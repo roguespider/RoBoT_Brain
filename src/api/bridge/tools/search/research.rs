@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 
 use anyhow::Result;
-use tokio::sync::Mutex;
 
 use crate::agent::decision::{CascadeDeps, ResearchCascade};
 use crate::api::bridge::tools::ToolOutput;
@@ -31,7 +30,7 @@ async fn should_bypass_cascade(database: &Arc<SqliteDatabase>, query: &str) -> b
     let knowledge_store = KnowledgeStore::new(10000);
     let capability_registry = StdMutex::new(CapabilityRegistry::new());
     let world_model = WorldModel::new();
-    let reflection_engine = Mutex::new(ReflectionEngine::new());
+    let reflection_engine = ReflectionEngine::new();
     let hypothesis_engine = HypothesisEngine::new();
     let current_plan: Option<Plan> = None;
     let latest_experience: Option<Experience> = None;

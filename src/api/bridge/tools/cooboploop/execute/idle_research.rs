@@ -1,4 +1,5 @@
 use serde_json;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use crate::api::bridge::tools::ToolOutput;
@@ -7,7 +8,9 @@ use crate::api::bridge::tools::cooboploop::inputs::*;
 /// Execute cooboploop_get_idle_state (S7.8)
 pub async fn execute_cooboploop_get_idle_state(
     loop_runner: &Arc<Mutex<crate::scheduler::cooboploop::loop_runner_engine::LoopRunner>>,
-    strategic_registry: &Arc<Mutex<crate::scheduler::cooboploop::strategic::StrategicObjectiveRegistry>>,
+    strategic_registry: &Arc<
+        Mutex<crate::scheduler::cooboploop::strategic::StrategicObjectiveRegistry>,
+    >,
 ) -> ToolOutput {
     use crate::scheduler::cooboploop::idle::{IdlePhase, IdleState};
     use crate::scheduler::cooboploop::loop_runner_engine::CyclePhase;
@@ -24,8 +27,8 @@ pub async fn execute_cooboploop_get_idle_state(
         };
         (
             phase,
-            runner.heartbeat_secs,
-            runner.reevaluation_interval_secs,
+            runner.heartbeat_secs.load(Ordering::SeqCst),
+            runner.reevaluation_interval_secs.load(Ordering::SeqCst),
             runner.cycle_count(),
         )
     };
@@ -77,11 +80,16 @@ pub async fn execute_cooboploop_configure_idle_reevaluation_interval(
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    runner.reevaluation_interval_secs = interval;
+    runner
+        .reevaluation_interval_secs
+        .store(interval, Ordering::SeqCst);
+    // Fix 18g: Propagate to idle_state which is the value actually compared
+    // at idle.rs should_wait()/periodic reevaluation.
+    runner.idle_state.set_interval(interval);
     ToolOutput::success(serde_json::json!({
         "message": "Idle reevaluation interval configured",
         "status": "ok",
-        "seconds": runner.reevaluation_interval_secs,
+        "seconds": runner.reevaluation_interval_secs.load(Ordering::SeqCst),
     }))
 }
 

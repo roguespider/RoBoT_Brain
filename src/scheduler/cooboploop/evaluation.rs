@@ -272,10 +272,46 @@ impl GoalEvaluator {
         &self.mission
     }
 
+    /// Mean tracked capability level across the goal's required capabilities
+    /// (Fix 18i: real success probability input, not a 1-risk proxy). Returns
+    /// 1.0 when no capabilities are required, 0.5 when no registry is wired.
+    fn capability_readiness(&self, goal: &AgentGoal) -> f32 {
+        if goal.required_capabilities.is_empty() {
+            return 1.0;
+        }
+        match self.capability_registry {
+            Some(ref registry_arc) => {
+                let registry = match registry_arc.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                let total: f32 = goal
+                    .required_capabilities
+                    .iter()
+                    .map(|cap_id_str| {
+                        let cap_id = super::capability::CapabilityId::from_string(cap_id_str);
+                        registry.get(&cap_id).map(|a| a.level).unwrap_or(0.0)
+                    })
+                    .sum();
+                (total / goal.required_capabilities.len() as f32).clamp(0.0, 1.0)
+            }
+            None => 0.5,
+        }
+    }
+
+    /// Probability of successful completion (§5 evaluation factor).
+    /// Fix 18i: blends the declared risk with actual capability readiness
+    /// instead of using a bare 1-risk proxy.
+    pub fn success_probability(&self, goal: &AgentGoal) -> f32 {
+        let risk_factor = (1.0 - goal.risk).clamp(0.0, 1.0);
+        let capability_factor = self.capability_readiness(goal);
+        (risk_factor * 0.5 + capability_factor * 0.5).clamp(0.01, 1.0)
+    }
+
     /// Compute priority for a goal using the formula from §A.2.
     pub fn compute_priority(&self, goal: &AgentGoal) -> f32 {
         let value = goal.expected_value;
-        let prob_success = (1.0 - goal.risk).clamp(0.01, 1.0);
+        let prob_success = self.success_probability(goal);
         let learning_value = goal.learning_value;
 
         // Urgency: incorporate deadline from evaluation state first, then goal
@@ -368,18 +404,6 @@ impl GoalEvaluator {
         } else {
             1.0
         };
-        // Cost: use expected_value as proxy when no separate cost field
-        // Strategic value based on source
-        let policy_name = format!("{:?}", self.current_policy());
-        drop(policy_name); // wire: exercise current_policy
-        let strategic_value = match goal.source {
-            super::sources::ObjectiveSource::HumanOrigin => 2.0,
-            super::sources::ObjectiveSource::LearningTarget => 1.5,
-            super::sources::ObjectiveSource::ImprovementTarget => 1.2,
-            super::sources::ObjectiveSource::ExternalOpportunity => 1.3,
-            _ => 1.0,
-        } * strategic_alignment_boost;
-
         // Mission alignment: boost goals aligned with current mission (§19 / T-COO-12)
         let mission_boost = if !self.mission().is_empty() && !self.mission().eq("Mission") {
             let mission_lower = self.mission().to_lowercase();
@@ -396,6 +420,24 @@ impl GoalEvaluator {
         } else {
             1.0
         };
+        // Strategic value based on source priority policy: human > system > learning > self-improvement > external (§5)
+        let source_priority = match goal.source {
+            super::sources::ObjectiveSource::HumanOrigin => 1.0,
+            super::sources::ObjectiveSource::SystemTrigger => 0.8,
+            super::sources::ObjectiveSource::LearningTarget => 0.6,
+            super::sources::ObjectiveSource::ImprovementTarget => 0.4,
+            super::sources::ObjectiveSource::ExternalOpportunity => 0.2,
+            _ => 0.5,
+        };
+        let strategic_value = match goal.source {
+            super::sources::ObjectiveSource::HumanOrigin => 2.0,
+            super::sources::ObjectiveSource::SystemTrigger => 1.5,
+            super::sources::ObjectiveSource::LearningTarget => 1.2,
+            super::sources::ObjectiveSource::ImprovementTarget => 1.0,
+            super::sources::ObjectiveSource::ExternalOpportunity => 0.8,
+            _ => 1.0,
+        } * strategic_alignment_boost;
+
         // Cost: wire real resource-cost tracking from HardwareProfile (§5 / T-COO-41)
         // Capability assessment now uses compare_capabilities() (§6 / T-COO-42)
         let hardware_profile = super::hardware::HardwareDiscovery::new().detect();
@@ -419,6 +461,7 @@ impl GoalEvaluator {
             * learning_value
             * strategic_value
             * mission_boost
+            * source_priority
             * workload_factor
             / cost.max(0.1);
         let adjusted = self.use_current_policy().compute(raw, goal);
@@ -428,7 +471,7 @@ impl GoalEvaluator {
 
     /// Evaluate a goal and return the criteria.
     pub fn evaluate(&self, goal: &AgentGoal) -> EvaluationCriteria {
-        let probability_of_success = (1.0 - goal.risk).clamp(0.01, 1.0);
+        let probability_of_success = self.success_probability(goal);
         let priority_score = self.compute_priority(goal);
 
         let urgency = if let Some(deadline) = goal.deadline {
@@ -440,9 +483,10 @@ impl GoalEvaluator {
 
         let strategic_value = match goal.source {
             super::sources::ObjectiveSource::HumanOrigin => 2.0,
-            super::sources::ObjectiveSource::LearningTarget => 1.5,
-            super::sources::ObjectiveSource::ImprovementTarget => 1.2,
-            super::sources::ObjectiveSource::ExternalOpportunity => 1.3,
+            super::sources::ObjectiveSource::SystemTrigger => 1.5,
+            super::sources::ObjectiveSource::LearningTarget => 1.2,
+            super::sources::ObjectiveSource::ImprovementTarget => 1.0,
+            super::sources::ObjectiveSource::ExternalOpportunity => 0.8,
             _ => 1.0,
         };
 
@@ -455,9 +499,6 @@ impl GoalEvaluator {
         };
         let total_cost = resource_cost.total();
 
-        // Wire: set_policy is called by external callers to configure the evaluator
-        let policy_name = format!("{:?}", self.policy());
-        drop(policy_name); // wire: exercise policy
         EvaluationCriteria {
             goal_id: goal.id.clone(),
             expected_value: goal.expected_value,

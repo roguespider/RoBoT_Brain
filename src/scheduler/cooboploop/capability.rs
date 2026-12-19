@@ -122,11 +122,34 @@ impl CapabilityRegistry {
     pub fn open(path: &str) -> Result<Self, String> {
         let conn = rusqlite::Connection::open(path).map_err(|e| format!("open db: {e}"))?;
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS capabilities (id TEXT PRIMARY KEY, name TEXT, level REAL DEFAULT 0.5, last_assessed TEXT, success_rate REAL DEFAULT 0.5);",
+            "CREATE TABLE IF NOT EXISTS capabilities (id TEXT PRIMARY KEY, name TEXT, level REAL DEFAULT 0.5, last_assessed TEXT, success_rate REAL DEFAULT 0.5);
+             CREATE TABLE IF NOT EXISTS capability_autonomy (capability_id TEXT PRIMARY KEY, level INTEGER NOT NULL DEFAULT 0);",
         ).map_err(|e| format!("create table: {e}"))?;
+        // Fix 18h: load persisted autonomy levels so promote_autonomy /
+        // set_autonomy decisions survive restarts instead of resetting to Manual.
+        let mut autonomy = std::collections::HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT capability_id, level FROM capability_autonomy")
+                .map_err(|e| format!("prepare autonomy load: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let id: String = row.get(0)?;
+                    let level: u8 = row.get(1)?;
+                    Ok((id, level))
+                })
+                .map_err(|e| format!("query autonomy rows: {e}"))?;
+            for row in rows {
+                let (id_str, level) = row.map_err(|e| format!("read autonomy row: {e}"))?;
+                autonomy.insert(
+                    CapabilityId::from_string(&id_str),
+                    AutonomyLevel::from(level),
+                );
+            }
+        }
         Ok(Self {
             capabilities: std::collections::HashMap::new(),
-            autonomy: std::collections::HashMap::new(),
+            autonomy,
             db: Some(conn),
         })
     }
@@ -242,8 +265,17 @@ impl CapabilityRegistry {
     }
 
     /// Track an explicit autonomy level for a capability.
+    /// Fix 18h: also persists the level to the DB-backed registry when present.
     pub fn set_autonomy(&mut self, id: CapabilityId, level: AutonomyLevel) {
-        self.autonomy.insert(id, level);
+        self.autonomy.insert(id.clone(), level);
+        if let Some(ref conn) = self.db
+            && let Err(e) = conn.execute(
+                "INSERT OR REPLACE INTO capability_autonomy (capability_id, level) VALUES (?1, ?2)",
+                rusqlite::params![id.key(), level as u8],
+            )
+        {
+            tracing::debug!("Failed to persist autonomy level for {}: {e}", id.key());
+        }
     }
 
     /// Advance one capability by exactly one autonomy level.

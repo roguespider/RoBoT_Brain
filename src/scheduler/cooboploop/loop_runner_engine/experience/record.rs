@@ -47,6 +47,11 @@ pub fn record_experience(runner: &mut LoopRunner) {
         exp.tags = vec![goal.title.clone(), execution.to_string()];
 
         runner.latest_experience = Some(exp.clone());
+        // Keep the research cascade's tier-3 input in sync
+        // (research_engine.md §2: tier 3 checks the latest experience).
+        if let Ok(mut manager) = runner.research_manager.lock() {
+            manager.set_latest_experience(Some(exp.clone()));
+        }
 
         // Persist via experience coordinator if available.
         if let Some(coordinator) = &runner.experience_coordinator {

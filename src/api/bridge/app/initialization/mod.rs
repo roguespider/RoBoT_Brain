@@ -263,6 +263,7 @@ impl App {
             coordinator,
             worker_manager,
             reflection_engine,
+            hypothesis_engine: hypothesis_engine_for_subscriber,
             evolution_engine,
             scheduler,
             metrics,

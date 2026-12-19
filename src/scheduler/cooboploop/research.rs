@@ -5,13 +5,13 @@
 // produces persistent knowledge/experience via the ResearchPipeline.
 
 use std::sync::{Arc, Mutex};
-use tokio::sync::Mutex as TokioMutex;
 
 use crate::agent::decision::{CascadeDeps, ResearchCascade};
 use crate::experience::hypothesis::HypothesisEngine;
 use crate::experience::reflection::engine::ReflectionEngine;
 use crate::experience::types::Experience;
 use crate::knowledge::store::KnowledgeStore;
+use crate::knowledge::types::{KnowledgeItem, KnowledgeSource, KnowledgeType};
 use crate::knowledge::world_model::store::WorldModel;
 use crate::memory::permanent::PermanentMemory;
 use crate::planning::engine::types::Plan;
@@ -41,6 +41,8 @@ pub enum PersistenceTarget {
 /// Research objective (§11 / T8.2).
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ResearchObjective {
+    /// Unique identifier assigned when the objective is created.
+    pub id: u64,
     pub topic: String,
     pub trigger: ResearchTrigger,
     pub persistence_target: PersistenceTarget,
@@ -64,7 +66,9 @@ pub struct ResearchManager {
     permanent_memory: Option<Arc<PermanentMemory>>,
     world_model: Option<Arc<WorldModel>>,
     hypothesis_engine: Option<Arc<HypothesisEngine>>,
-    reflection_engine: Option<Arc<TokioMutex<ReflectionEngine>>>,
+    /// Reflection engine shared with the app (internally synchronized via
+    /// Arc<RwLock<..>> state, so no external lock wrapper is needed).
+    reflection_engine: Option<Arc<ReflectionEngine>>,
     /// Capability registry for tier 4 skills check.
     capability_registry: Option<Arc<Mutex<CapabilityRegistry>>>,
     current_plan: Option<Plan>,
@@ -103,6 +107,11 @@ impl ResearchManager {
         self.tokio_handle = Some(handle);
     }
 
+    /// Get the Tokio runtime handle if available (Fix 15: for blocking skill execution).
+    pub fn tokio_handle(&self) -> Option<tokio::runtime::Handle> {
+        self.tokio_handle.clone()
+    }
+
     /// Clone the research pipeline for dispatch.
     pub fn get_research_pipeline(
         &self,
@@ -111,6 +120,7 @@ impl ResearchManager {
     }
 
     /// Create a research objective, returns the assigned ID (§T8.4).
+    /// Prevents duplicate research topics from being enqueued multiple times.
     pub fn create_objective(
         &mut self,
         topic: String,
@@ -118,9 +128,14 @@ impl ResearchManager {
         persistence_target: PersistenceTarget,
         expected_knowledge: String,
     ) -> u64 {
+        // Prevent duplicate research topics from being enqueued multiple times.
+        if let Some(existing) = self.objectives.iter().find(|o| o.topic == topic) {
+            return existing.id;
+        }
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         self.objectives.push(ResearchObjective {
+            id,
             topic,
             trigger,
             persistence_target,
@@ -135,25 +150,14 @@ impl ResearchManager {
     }
 
     /// Set the memory repository for research result persistence (§11 / T8.3).
+    /// Persistence happens inside `record_research_experience`; the trait
+    /// exposes only `store()`, so no read-side accessor exists (Fix 18:
+    /// removed the unusable ref/clone plumbing that fed an unused parameter).
     pub fn set_memory_repository(
         &mut self,
         repo: Arc<dyn crate::memory::repository::MemoryRepository>,
     ) {
         self.memory_repository = Some(repo);
-    }
-
-    /// Get a reference to the configured memory repository (§11 / T8.3).
-    pub fn memory_repository_ref(
-        &self,
-    ) -> Option<&Arc<dyn crate::memory::repository::MemoryRepository>> {
-        self.memory_repository.as_ref()
-    }
-
-    /// Clone the configured memory repository for dispatch (§11 / T8.3).
-    pub fn memory_repository_clone(
-        &self,
-    ) -> Option<Arc<dyn crate::memory::repository::MemoryRepository>> {
-        self.memory_repository.clone()
     }
 
     // --- 9-tier confidence cascade setters (research_engine.md §2) ---
@@ -174,7 +178,7 @@ impl ResearchManager {
         self.hypothesis_engine = Some(engine);
     }
 
-    pub fn set_reflection_engine(&mut self, engine: Arc<TokioMutex<ReflectionEngine>>) {
+    pub fn set_reflection_engine(&mut self, engine: Arc<ReflectionEngine>) {
         self.reflection_engine = Some(engine);
     }
 
@@ -195,10 +199,7 @@ impl ResearchManager {
     /// Checks the 9-tier confidence cascade before dispatching to the
     /// ResearchPipeline. If any tier 1-8 can answer the query, research is
     /// skipped. Research is the last resort (tier 9).
-    pub fn dispatch_next(
-        &mut self,
-        memory_repository: Option<&dyn crate::memory::repository::MemoryRepository>,
-    ) -> Result<String, String> {
+    pub fn dispatch_next(&mut self) -> Result<String, String> {
         // Get the first pending objective
         let objective = self
             .objectives
@@ -206,10 +207,8 @@ impl ResearchManager {
             .cloned()
             .ok_or_else(|| "No pending research objectives".to_string())?;
 
-        // Check if the topic is already known in the repository.
-        let already_known = memory_repository
-            .map(|repo| self.check_already_known(&objective.topic, repo))
-            .unwrap_or(false);
+        // Check if the topic is already known (knowledge-store backed search).
+        let already_known = self.check_already_known(&objective.topic);
         if already_known {
             tracing::debug!(
                 "Research topic already known, removing objective: {}",
@@ -238,6 +237,8 @@ impl ResearchManager {
             let capability_registry = self.capability_registry.clone();
             let current_plan = self.current_plan.clone();
             let latest_experience = self.latest_experience.clone();
+            let persistence_target = objective.persistence_target.clone();
+            let memory_repository = self.memory_repository.clone();
 
             handle.spawn(async move {
                 // 9-tier confidence cascade gate (research_engine.md §2).
@@ -302,6 +303,15 @@ impl ResearchManager {
                             findings = result.findings.len(),
                             "Research completed successfully"
                         );
+                        // Persist findings per the objective's persistence
+                        // target (§11 / T8.3) instead of dropping them.
+                        Self::persist_research_findings(
+                            &topic_clone,
+                            &result,
+                            persistence_target,
+                            knowledge_store.as_deref(),
+                            memory_repository.as_ref(),
+                        );
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -317,27 +327,119 @@ impl ResearchManager {
         Ok(experience_id)
     }
 
-    /// Check if a research topic is already known in the memory repository.
-    fn check_already_known(
-        &self,
-        topic: &str,
-        repository: &dyn crate::memory::repository::MemoryRepository,
-    ) -> bool {
-        // Log the repository check for observability
-        tracing::debug!(
-            "Checking memory repository for existing knowledge about: {}",
-            topic
-        );
-        // In production, this would query stored memories for relevant content
-        // using semantic search. For now we return false to ensure research
-        // gets dispatched when needed.
-        let repository_type = std::any::type_name_of_val(repository);
-        tracing::debug!(
-            "Memory repository type: {} — checking topic: {}",
-            repository_type,
-            topic
-        );
+    /// Check if a research topic is already known in the knowledge base.
+    ///
+    /// Uses the KnowledgeStore search to determine if sufficient knowledge
+    /// already exists about the topic (Fix 9: real implementation, not stub).
+    fn check_already_known(&self, topic: &str) -> bool {
+        // Check the knowledge store for existing knowledge about this topic.
+        if let Some(ref kstore) = self.knowledge_store {
+            let results = kstore.search(topic);
+            // If we have at least one high-confidence knowledge item about the topic,
+            // consider it already known and skip redundant research.
+            let has_significant_knowledge =
+                results.iter().any(|item| item.confidence.overall() >= 0.7);
+            if has_significant_knowledge {
+                tracing::debug!(
+                    "Research topic '{}' already covered by {} knowledge items (skipping)",
+                    topic,
+                    results.len()
+                );
+                return true;
+            }
+        }
         false
+    }
+
+    /// Persist research findings according to the objective's persistence
+    /// target (§11 / T8.3): KnowledgeBase routes findings into the shared
+    /// knowledge store, ExperienceLog routes a summary into the memory
+    /// repository, and Both routes to both sinks.
+    fn persist_research_findings(
+        topic: &str,
+        result: &crate::research::ResearchResult,
+        target: PersistenceTarget,
+        knowledge_store: Option<&KnowledgeStore>,
+        memory_repository: Option<&Arc<dyn crate::memory::repository::MemoryRepository>>,
+    ) {
+        let persist_knowledge = matches!(
+            target,
+            PersistenceTarget::KnowledgeBase | PersistenceTarget::Both
+        );
+        let persist_experience = matches!(
+            target,
+            PersistenceTarget::ExperienceLog | PersistenceTarget::Both
+        );
+        if persist_knowledge {
+            match knowledge_store {
+                Some(store) => {
+                    for finding in &result.findings {
+                        let item = KnowledgeItem::new(
+                            uuid::Uuid::new_v4().to_string(),
+                            KnowledgeType::Fact,
+                            finding.statement.clone(),
+                            finding.confidence,
+                            KnowledgeSource::External(format!("research:{topic}")),
+                            vec!["research".to_string(), topic.to_string()],
+                        );
+                        store.add(item);
+                    }
+                    tracing::debug!(
+                        research_topic = %topic,
+                        stored = result.findings.len(),
+                        "Research findings persisted to knowledge store"
+                    );
+                }
+                None => {
+                    tracing::warn!(
+                        research_topic = %topic,
+                        findings = result.findings.len(),
+                        "No knowledge store configured; knowledge persistence skipped"
+                    );
+                }
+            }
+        }
+        if persist_experience {
+            match memory_repository {
+                Some(repo) => {
+                    use crate::memory::types::{MemoryItem, MemoryLayer, MemoryType};
+                    let statements: Vec<&str> = result
+                        .findings
+                        .iter()
+                        .map(|finding| finding.statement.as_str())
+                        .collect();
+                    let content = format!(
+                        "Research completed — topic: {}\nFindings ({}):\n{}",
+                        topic,
+                        result.findings.len(),
+                        statements.join("\n- ")
+                    );
+                    let mut item = MemoryItem::new(
+                        MemoryLayer::Working,
+                        MemoryType::Experience,
+                        content,
+                        format!("cooboploop_research_{topic}"),
+                    );
+                    item.importance = 0.7;
+                    item.add_tag("research");
+                    item.add_tag(topic);
+                    if let Err(e) = repo.store(&item) {
+                        tracing::warn!("Failed to persist research findings to memory: {e}");
+                    } else {
+                        tracing::debug!(
+                            research_topic = %topic,
+                            "Research findings persisted to memory repository"
+                        );
+                    }
+                }
+                None => {
+                    tracing::warn!(
+                        research_topic = %topic,
+                        "No memory repository configured; experience persistence skipped"
+                    );
+                }
+            }
+        }
     }
 
     /// Record a research experience for the given objective.

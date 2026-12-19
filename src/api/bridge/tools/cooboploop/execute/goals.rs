@@ -176,30 +176,40 @@ pub async fn execute_cooboploop_update_goal_status(
         }
     }
 
-    match queue.goals.get_mut(&input.goal_id) {
-        Some(goal) => {
-            goal.status = match input.new_status.to_lowercase().as_str() {
-                "discovered" => crate::scheduler::cooboploop::queue::GoalStatus::Discovered,
-                "evaluating" => crate::scheduler::cooboploop::queue::GoalStatus::Evaluating,
-                "accepted" => crate::scheduler::cooboploop::queue::GoalStatus::Accepted,
-                "queued" => crate::scheduler::cooboploop::queue::GoalStatus::Queued,
-                "blocked" => crate::scheduler::cooboploop::queue::GoalStatus::Blocked,
-                "deferred" => crate::scheduler::cooboploop::queue::GoalStatus::Deferred,
-                "active" => crate::scheduler::cooboploop::queue::GoalStatus::Active,
-                "verifying" => crate::scheduler::cooboploop::queue::GoalStatus::Verifying,
-                "completed" => crate::scheduler::cooboploop::queue::GoalStatus::Completed,
-                "failed" => crate::scheduler::cooboploop::queue::GoalStatus::Failed,
-                "cancelled" => crate::scheduler::cooboploop::queue::GoalStatus::Cancelled,
-                "rejected" => crate::scheduler::cooboploop::queue::GoalStatus::Rejected,
-                "archived" => crate::scheduler::cooboploop::queue::GoalStatus::Archived,
-                _ => return ToolOutput::error(format!("Invalid status: {}", input.new_status)),
-            };
-            ToolOutput::success(serde_json::json!({
-                "status": "updated",
-                "goal_id": input.goal_id,
-                "new_status": input.new_status,
-            }))
+    // Fix 18c: Route through the valid_transition state machine instead of
+    // directly assigning goal.status (which bypasses transition validation).
+    let target_status = match input.new_status.to_lowercase().as_str() {
+        "discovered" => Some(crate::scheduler::cooboploop::queue::GoalStatus::Discovered),
+        "evaluating" => Some(crate::scheduler::cooboploop::queue::GoalStatus::Evaluating),
+        "accepted" => Some(crate::scheduler::cooboploop::queue::GoalStatus::Accepted),
+        "queued" => Some(crate::scheduler::cooboploop::queue::GoalStatus::Queued),
+        "blocked" => Some(crate::scheduler::cooboploop::queue::GoalStatus::Blocked),
+        "deferred" => Some(crate::scheduler::cooboploop::queue::GoalStatus::Deferred),
+        "active" => Some(crate::scheduler::cooboploop::queue::GoalStatus::Active),
+        "verifying" => Some(crate::scheduler::cooboploop::queue::GoalStatus::Verifying),
+        "completed" => Some(crate::scheduler::cooboploop::queue::GoalStatus::Completed),
+        "failed" => Some(crate::scheduler::cooboploop::queue::GoalStatus::Failed),
+        "cancelled" => Some(crate::scheduler::cooboploop::queue::GoalStatus::Cancelled),
+        "rejected" => Some(crate::scheduler::cooboploop::queue::GoalStatus::Rejected),
+        "archived" => Some(crate::scheduler::cooboploop::queue::GoalStatus::Archived),
+        _ => None,
+    };
+
+    match target_status {
+        Some(status) => {
+            // Use the queue's transition method which validates via valid_transition().
+            match queue.transition(&input.goal_id, status) {
+                Ok(()) => ToolOutput::success(serde_json::json!({
+                    "status": "updated",
+                    "goal_id": input.goal_id,
+                    "new_status": input.new_status,
+                })),
+                Err(e) => ToolOutput::error(format!(
+                    "Transition to '{}' rejected by state machine: {e}",
+                    input.new_status
+                )),
+            }
         }
-        None => ToolOutput::error(format!("Goal {} not found", input.goal_id)),
+        None => ToolOutput::error(format!("Invalid status: {}", input.new_status)),
     }
 }

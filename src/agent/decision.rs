@@ -5,7 +5,6 @@
 //! skipped. Research is the last resort.
 
 use std::sync::Mutex as StdMutex;
-use tokio::sync::Mutex;
 
 use crate::experience::hypothesis::HypothesisEngine;
 use crate::experience::types::Experience;
@@ -23,7 +22,7 @@ pub struct CascadeDeps<'a> {
     pub capability_registry: Option<&'a StdMutex<CapabilityRegistry>>,
     pub knowledge_store: &'a KnowledgeStore,
     pub latest_experience: Option<&'a Experience>,
-    pub reflection_engine: &'a Mutex<crate::experience::reflection::engine::ReflectionEngine>,
+    pub reflection_engine: &'a crate::experience::reflection::engine::ReflectionEngine,
     pub current_plan: &'a Option<Plan>,
     pub permanent_memory: &'a PermanentMemory,
     pub world_model: &'a WorldModel,
@@ -164,12 +163,13 @@ impl ResearchCascade {
     /// Checks the reflection engine for validated reflections matching the topic.
     /// Returns `true` if a validated reflection with sufficient confidence exists.
     async fn check_reflections(
-        engine: &Mutex<crate::experience::reflection::engine::ReflectionEngine>,
+        engine: &crate::experience::reflection::engine::ReflectionEngine,
         topic: &str,
     ) -> bool {
-        let guard = engine.lock().await;
+        // ReflectionEngine is internally synchronized (Arc<RwLock<..>> state),
+        // so the cascade reads it directly without an external lock.
         let topic_lower = topic.to_lowercase();
-        let reflections = guard.list_validated().await;
+        let reflections = engine.list_validated().await;
         for r in reflections {
             let content = format!("{} {} {}", r.title, r.summary, r.description);
             let content_lower = content.to_lowercase();

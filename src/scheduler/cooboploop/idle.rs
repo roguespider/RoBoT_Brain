@@ -125,7 +125,8 @@ pub struct IdleState {
 }
 
 impl IdleState {
-    /// Create a new idle state.
+    /// Create a new idle state with the given reevaluation interval.
+    /// Per CoObOpLoop.md §9-10: system SHOULD periodically reevaluate state.
     pub fn new(reevaluation_interval_secs: u64) -> Self {
         Self {
             phase: IdlePhase::Active,
@@ -178,6 +179,49 @@ impl IdleState {
         self.phase = IdlePhase::Waiting;
     }
 
+    /// Periodic idle reevaluation (§9-10 / CoObOpLoop.md).
+    /// When in Wait phase, periodically evaluates for useful work
+    /// based on reevaluation_interval_secs.
+    /// Returns (work_categories, should_wait) per architecture.
+    pub fn periodic_reevaluation(
+        &mut self,
+        strategic_objectives: &[super::strategic::StrategicObjectiveRecord],
+    ) -> (Vec<ActivityCategory>, bool) {
+        // Only reevaluate when in Wait or Maintenance phase
+        if !matches!(self.phase, IdlePhase::Waiting | IdlePhase::Maintenance) {
+            return (Vec::new(), true);
+        }
+
+        // Increment seconds since activity
+        self.seconds_since_activity = self.seconds_since_activity.saturating_add(1);
+
+        // Check if enough time has passed for reevaluation
+        if self.seconds_since_activity < self.reevaluation_interval_secs {
+            return (Vec::new(), true);
+        }
+
+        // Reset counter after reevaluation
+        self.seconds_since_activity = 0;
+
+        // Evaluate for useful work per §9 categories
+        let (work, inactivity) = self.evaluate_useful_work(strategic_objectives);
+
+        // Record deliberate inactivity if no useful work
+        let work_empty = work.is_empty();
+        if work_empty {
+            if let Some(event) = inactivity {
+                tracing::debug!(
+                    "Idle reevaluation: deliberate inactivity — {}",
+                    event.reason
+                );
+            }
+        } else {
+            tracing::debug!("Idle reevaluation: useful work found — {:?}", work);
+        }
+
+        (work, work_empty)
+    }
+
     /// Evaluate categories with useful work available (§7.4 / §9).
     /// Per CoObOpLoop.md §9: evaluates pending objectives, system maintenance,
     /// bug investigation, research, knowledge consolidation, memory maintenance,
@@ -187,16 +231,18 @@ impl IdleState {
         &mut self,
         strategic_objectives: &[super::strategic::StrategicObjectiveRecord],
     ) -> (Vec<ActivityCategory>, Option<DeliberateInactivity>) {
+        // Preserve the configured reevaluation interval; do not overwrite it.
+        // The interval is set via cooboploop_configure_idle_reevaluation_interval.
         let interval = self.get_interval();
-        let updated = self.update_interval(60);
         let interval_display = interval.to_string();
-        let updated_display = updated.to_string();
-        tracing::debug!("Idle interval: {interval_display} -> {updated_display}");
+        tracing::debug!("Idle interval: {interval_display}");
         let mut work = Vec::new();
         let mut inactivity = None;
 
-        // Evaluate pending objectives (§9 / T-COO-08)
-        if !self.queue_empty || self.objectives_processed > 0 {
+        // Evaluate pending objectives (§9 / T-COO-08).
+        // Only reflect live queue state — not a cumulative counter that would
+        // permanently prevent the deliberate-inactivity gate from firing.
+        if !self.queue_empty {
             work.push(ActivityCategory::PendingObjectives);
         }
 

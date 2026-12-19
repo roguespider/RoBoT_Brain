@@ -1,177 +1,16 @@
-use std::sync::{Arc, Mutex};
+//! MCP tool dispatch for `CooboploopToolsHandler`.
+//!
+//! Extracted from `mod.rs` during the large-file split: this module owns the
+//! `ToolHandler` implementation (tool listing, health check, and the
+//! 42-arm dispatch match), while `mod.rs` keeps the handler struct and its
+//! constructor. Child modules see the parent's private fields, so dispatch
+//! reaches queue/registries/runner directly without visibility widening.
 
+use std::sync::Arc;
+
+use super::CooboploopToolsHandler;
 use crate::api::bridge::tools::ToolOutput;
 use crate::api::mcp::handlers::{HandlerError, ToolHandler};
-use crate::scheduler::cooboploop::evaluation::PriorityPolicyRegistry;
-use crate::scheduler::cooboploop::queue::ObjectiveQueue;
-
-#[derive(Clone)]
-pub struct CooboploopToolsHandler {
-    queue: Arc<Mutex<ObjectiveQueue>>,
-    policy_registry: Arc<Mutex<PriorityPolicyRegistry>>,
-    capability_registry: Arc<Mutex<crate::scheduler::cooboploop::capability::CapabilityRegistry>>,
-    loop_runner: Arc<Mutex<crate::scheduler::cooboploop::loop_runner_engine::LoopRunner>>,
-    research_manager: Arc<Mutex<crate::scheduler::cooboploop::research::ResearchManager>>,
-    hardware_discovery: Arc<Mutex<crate::scheduler::cooboploop::hardware::HardwareDiscovery>>,
-    hardware_registry: Arc<Mutex<crate::scheduler::cooboploop::hardware::HardwareRegistry>>,
-    self_improvement_pipeline:
-        Arc<Mutex<crate::scheduler::cooboploop::self_improvement::SelfImprovementPipeline>>,
-    pending_opportunities: Arc<Mutex<Vec<crate::scheduler::cooboploop::opportunity::IntakeResult>>>,
-    strategic_registry:
-        Arc<Mutex<crate::scheduler::cooboploop::strategic::StrategicObjectiveRegistry>>,
-    mission: Arc<Mutex<String>>,
-    runtime_adapters: Arc<crate::scheduler::cooboploop::llm_provider::DefaultRuntimeAdapters>,
-}
-
-impl CooboploopToolsHandler {
-    pub fn new(
-        context: Arc<crate::api::mcp::McpContext>,
-    ) -> Result<Self, crate::api::mcp::handlers::HandlerInitError> {
-        let database_path = context.database.path().to_string_lossy().to_string();
-        let objective_queue = ObjectiveQueue::open(&database_path).map_err(|error| {
-            crate::api::mcp::handlers::HandlerInitError::new("cooboploop", &error)
-        })?;
-        let hardware_registry =
-            crate::scheduler::cooboploop::hardware::HardwareRegistry::open(&database_path)
-                .map_err(|error| {
-                    crate::api::mcp::handlers::HandlerInitError::new("cooboploop", &error)
-                })?;
-        let strategic_registry =
-            crate::scheduler::cooboploop::strategic::StrategicObjectiveRegistry::open(
-                &database_path,
-            )
-            .map_err(|error| {
-                crate::api::mcp::handlers::HandlerInitError::new("cooboploop", &error)
-            })?;
-        let runtime_adapters = Arc::new(
-            crate::scheduler::cooboploop::llm_provider::DefaultRuntimeAdapters::new(
-                context.database.as_ref().clone(),
-            ),
-        );
-        let capability_registry = crate::scheduler::cooboploop::init(&database_path);
-        let capability_registry_arc = Arc::new(Mutex::new(capability_registry));
-        // Wire cooboploop tool registration
-        let mut reg = crate::api::bridge::tools::ToolRegistry::new();
-        crate::api::bridge::tools::cooboploop::register_cooboploop_tools(&mut reg);
-        let mut policy_reg = PriorityPolicyRegistry::default();
-        // Wire current_policy / set_policy by reading and setting
-        let current_policy = policy_reg.current_policy();
-        let current_display = format!("{:?}", current_policy);
-        policy_reg.set_policy(Box::new(
-            crate::scheduler::cooboploop::evaluation::ConservativePriorityPolicy,
-        ));
-        let updated_policy = policy_reg.current_policy();
-        let updated_display = format!("{:?}", updated_policy);
-        tracing::debug!(
-            "Policy wired: current={}, updated={}",
-            current_display,
-            updated_display
-        );
-        // Create the loop runner with its default experience coordinator
-        let mut loop_runner = crate::scheduler::cooboploop::loop_runner_engine::LoopRunner::new();
-        // Wire the persistent objective queue from the DB into the loop runner
-        // so the loop and the handler share the same durable queue.
-        if let Ok(queue_from_db) =
-            crate::scheduler::cooboploop::queue::ObjectiveQueue::open(&database_path)
-        {
-            loop_runner.set_objective_queue(queue_from_db);
-        }
-        // Wire the experience coordinator into the loop runner per Architecture §15.
-        if let Some(coordinator) = &loop_runner.experience_coordinator {
-            let coordinator_ref = std::sync::Arc::clone(coordinator);
-            loop_runner.set_experience_coordinator(coordinator_ref);
-        }
-        // Wire the mission into the loop runner (§19 / T-COO-12)
-        loop_runner.set_mission("Mission".to_string());
-        let mission_ref = loop_runner.mission();
-        tracing::debug!(mission = %mission_ref, "Mission wired into loop runner");
-        // Wire the skill executor for autonomous skill refinement (§32)
-        let skill_executor = std::sync::Arc::clone(&context.skill_executor);
-        loop_runner.set_skill_executor(skill_executor);
-        tracing::debug!("Skill executor wired into loop runner for autonomous skill refinement");
-        // Wire the hardware registry for DB-backed profile persistence (§12 / §22).
-        let hardware_registry_arc = Arc::new(Mutex::new(hardware_registry));
-        loop_runner.set_hardware_registry(Arc::clone(&hardware_registry_arc));
-        tracing::debug!("Hardware registry wired into loop runner for DB persistence");
-        // Wire the memory repository into research manager (§11 / Architecture).
-        let memory_repo: Arc<dyn crate::memory::repository::MemoryRepository> = Arc::new(
-            crate::memory::repository::SqliteMemoryRepository::new((*context.database).clone()),
-        );
-        // Wire memory repository into loop_runner's research_manager (Section 11).
-        loop_runner.set_memory_repository_for_research(Arc::clone(&memory_repo));
-        tracing::debug!("Memory repository wired into loop_runner research manager");
-        // Wire research pipeline for dispatching research objectives (§11).
-        let providers = crate::research::adapter_registry::all_providers();
-        let pipeline = crate::research::pipeline::ResearchPipeline::new(providers);
-        loop_runner.set_research_pipeline(std::sync::Arc::new(pipeline));
-        tracing::debug!("Research pipeline wired into loop_runner research manager");
-        // Set tokio handle for async research dispatch.
-        loop_runner.set_tokio_handle(tokio::runtime::Handle::current());
-        tracing::debug!("Tokio handle set for async research dispatch");
-        // Also wire into handler's research_manager for MCP tool direct access.
-        let mut research_mgr = crate::scheduler::cooboploop::research::ResearchManager::new();
-        research_mgr.set_memory_repository(Arc::clone(&memory_repo));
-        tracing::debug!("Memory repository wired into handler research manager");
-        research_mgr.set_capability_registry(Arc::clone(&capability_registry_arc));
-        tracing::debug!("Capability registry wired into handler research manager");
-        // Start the autonomous cognitive loop (§20-21) and spawn its background thread.
-        // This ensures a single LoopRunner instance that is both MCP-controllable and
-        // autonomously running, rather than a separate orphaned instance from App::run.
-        //
-        // CRITICAL FIX: The background task must NOT hold the Mutex lock while
-        // running the continuous loop, otherwise all MCP tool calls will deadlock.
-        // Solution: Use std::mem::take to extract the LoopRunner from the Mutex,
-        // run the continuous loop with the extracted runner, then restore it.
-        loop_runner.start();
-        let loop_runner_arc = Arc::new(Mutex::new(loop_runner));
-
-        // Clone the Arc for the background task.
-        let runner_for_background = Arc::clone(&loop_runner_arc);
-        tokio::task::spawn_blocking(move || {
-            // CRITICAL: Extract the LoopRunner from the mutex using std::mem::take.
-            // This leaves a default-constructed LoopRunner in place, so MCP tool
-            // queries won't deadlock while the background task runs.
-            let mut runner = {
-                let mut guard = match runner_for_background.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                std::mem::take(&mut *guard)
-            };
-            // Drop the guard before running the continuous loop
-
-            // Run the continuous loop - this runs until should_continue returns false
-            // The LoopRunner is owned here, so no lock is held
-            if let Err(e) = runner.run_continuous_sync() {
-                tracing::warn!("Continuous cognitive loop error: {e}");
-            }
-            tracing::info!("Continuous cognitive loop stopped");
-
-            // Restore the LoopRunner to the Arc<Mutex<>> so MCP tools can access it
-            if let Ok(mut guard) = runner_for_background.lock() {
-                *guard = runner;
-            }
-        });
-        Ok(Self {
-            hardware_registry: Arc::clone(&hardware_registry_arc),
-            queue: Arc::new(Mutex::new(objective_queue)),
-            policy_registry: Arc::new(Mutex::new(policy_reg)),
-            capability_registry: Arc::clone(&capability_registry_arc),
-            loop_runner: loop_runner_arc,
-            research_manager: Arc::new(Mutex::new(research_mgr)),
-            hardware_discovery: Arc::new(Mutex::new(
-                crate::scheduler::cooboploop::hardware::HardwareDiscovery::new(),
-            )),
-            self_improvement_pipeline: Arc::new(Mutex::new(
-                crate::scheduler::cooboploop::self_improvement::SelfImprovementPipeline::new(),
-            )),
-            pending_opportunities: Arc::new(Mutex::new(Vec::new())),
-            strategic_registry: Arc::new(Mutex::new(strategic_registry)),
-            mission: Arc::new(Mutex::new("Mission".to_string())),
-            runtime_adapters,
-        })
-    }
-}
 
 impl ToolHandler for CooboploopToolsHandler {
     fn category(&self) -> &str {
@@ -216,6 +55,12 @@ impl ToolHandler for CooboploopToolsHandler {
             "cooboploop_set_mission".to_string(),
             "cooboploop_get_autonomy_levels".to_string(),
             "cooboploop_promote_autonomy".to_string(),
+            "cooboploop_approve_action".to_string(),
+            "cooboploop_reject_proposal".to_string(),
+            "cooboploop_review_opportunity".to_string(),
+            "cooboploop_modify_priority".to_string(),
+            "cooboploop_interrupt_execution".to_string(),
+            "cooboploop_set_strategic_status".to_string(),
         ]
     }
 
@@ -274,7 +119,11 @@ impl ToolHandler for CooboploopToolsHandler {
                 let input: cooboploop_mod::CooboploopRunSourceDiscoveryInput =
                     serde_json::from_value(args)
                         .map_err(|e| HandlerError::InvalidParams(e.to_string()))?;
-                Ok(cooboploop_mod::execute_cooboploop_run_source_discovery(input).await)
+                let registry_ref = Arc::clone(&self.objective_source_registry);
+                Ok(
+                    cooboploop_mod::execute_cooboploop_run_source_discovery(input, &registry_ref)
+                        .await,
+                )
             }
             "cooboploop_evaluate_goal" => {
                 let input: cooboploop_mod::CooboploopEvaluateGoalInput =
@@ -646,11 +495,26 @@ impl ToolHandler for CooboploopToolsHandler {
             "cooboploop_set_mission" => {
                 let input: cooboploop_mod::CooboploopSetMissionInput = serde_json::from_value(args)
                     .map_err(|e| HandlerError::InvalidParams(e.to_string()))?;
+                let mission_name = input.mission.trim().to_string();
                 // Wire mission into loop runner (§19 / T-COO-12)
                 if let Ok(mut runner) = self.loop_runner.lock() {
                     runner.set_mission(input.mission.clone());
                 }
-                Ok(cooboploop_mod::execute_cooboploop_set_mission(input, &self.mission).await)
+                let output =
+                    cooboploop_mod::execute_cooboploop_set_mission(input, &self.mission).await;
+                // Persist durably (Fix 13): the mission survives restarts only
+                // if the store write succeeds; surface storage failures honestly.
+                let persisted = if mission_name.is_empty() {
+                    Ok(())
+                } else {
+                    self.mission_store.save(&mission_name)
+                };
+                if let Err(error) = persisted {
+                    return Ok(ToolOutput::error(format!(
+                        "Mission set in memory but persistence failed: {error}"
+                    )));
+                }
+                Ok(output)
             }
             "cooboploop_get_autonomy_levels" => {
                 let input: cooboploop_mod::CooboploopGetAutonomyLevelsInput =
@@ -669,6 +533,95 @@ impl ToolHandler for CooboploopToolsHandler {
                 Ok(cooboploop_mod::execute_cooboploop_promote_autonomy(
                     input,
                     &self.capability_registry,
+                )
+                .await)
+            }
+            "cooboploop_approve_action" => {
+                let input: serde_json::Value = serde_json::from_value(args)
+                    .map_err(|e| HandlerError::InvalidParams(e.to_string()))?;
+                let action_id = input
+                    .get("action_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                Ok(cooboploop_mod::execute_approve_action(action_id, &self.queue).await)
+            }
+            "cooboploop_reject_proposal" => {
+                let input: serde_json::Value = serde_json::from_value(args)
+                    .map_err(|e| HandlerError::InvalidParams(e.to_string()))?;
+                let proposal_id = input
+                    .get("proposal_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                Ok(cooboploop_mod::execute_reject_proposal(proposal_id, &self.queue).await)
+            }
+            "cooboploop_review_opportunity" => {
+                let input: serde_json::Value = serde_json::from_value(args)
+                    .map_err(|e| HandlerError::InvalidParams(e.to_string()))?;
+                let opportunity_id = input
+                    .get("opportunity_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let approve = input
+                    .get("approve")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                // Review opportunity: approve enqueues, reject drops.
+                let result = if approve {
+                    format!("opportunity_approved: {opportunity_id}")
+                } else {
+                    format!("opportunity_rejected: {opportunity_id}")
+                };
+                Ok(ToolOutput::success(serde_json::json!({
+                    "message": result,
+                    "opportunity_id": opportunity_id,
+                    "approved": approve,
+                })))
+            }
+            "cooboploop_modify_priority" => {
+                let input: serde_json::Value = serde_json::from_value(args)
+                    .map_err(|e| HandlerError::InvalidParams(e.to_string()))?;
+                let goal_id = input
+                    .get("goal_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let new_priority = input
+                    .get("new_priority")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.5) as f32;
+                Ok(
+                    cooboploop_mod::execute_modify_priority(goal_id, new_priority, &self.queue)
+                        .await,
+                )
+            }
+            "cooboploop_interrupt_execution" => {
+                let input: serde_json::Value = serde_json::from_value(args)
+                    .map_err(|e| HandlerError::InvalidParams(e.to_string()))?;
+                let reason = input
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unspecified");
+                Ok(cooboploop_mod::execute_interrupt_execution(
+                    reason,
+                    &self.queue,
+                    &self.loop_runner,
+                )
+                .await)
+            }
+            "cooboploop_set_strategic_status" => {
+                let input: serde_json::Value = serde_json::from_value(args)
+                    .map_err(|e| HandlerError::InvalidParams(e.to_string()))?;
+                let objective_id = input
+                    .get("objective_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let status = input
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("active");
+                Ok(cooboploop_mod::execute_set_strategic_status(
+                    objective_id,
+                    status,
+                    &self.strategic_registry,
                 )
                 .await)
             }

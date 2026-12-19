@@ -1,5 +1,7 @@
 //! Configuration for the LoopRunner.
 
+use std::sync::atomic::Ordering;
+
 /// Configuration parameters for the LoopRunner.
 pub struct LoopRunnerConfig {
     pub heartbeat_secs: u64,
@@ -32,8 +34,12 @@ impl LoopRunnerConfig {
     pub fn apply_to(&self, runner: &mut super::loop_runner::LoopRunner) {
         runner.set_autonomous(self.autonomous_operation_enabled);
         runner.set_mission(self.mission.clone());
-        runner.heartbeat_secs = self.heartbeat_secs;
-        runner.reevaluation_interval_secs = self.reevaluation_interval_secs;
+        runner
+            .heartbeat_secs
+            .store(self.heartbeat_secs, Ordering::SeqCst);
+        runner
+            .reevaluation_interval_secs
+            .store(self.reevaluation_interval_secs, Ordering::SeqCst);
         if let Some(max) = self.max_cycles {
             runner.set_max_cycles(max);
         }

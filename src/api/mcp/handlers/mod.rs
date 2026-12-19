@@ -55,6 +55,7 @@ pub mod planner_handler;
 pub mod reflection_handler;
 pub mod search_handler;
 pub mod skills_handler;
+pub mod testing_handler;
 pub mod workflow_handler;
 pub mod world_model_handler;
 
@@ -195,6 +196,7 @@ pub use planner_handler::PlannerToolsHandler;
 pub use reflection_handler::ReflectionToolsHandler;
 pub use search_handler::SearchToolsHandler;
 pub use skills_handler::SkillsToolsHandler;
+pub use testing_handler::TestingToolsHandler;
 pub use workflow_handler::WorkflowToolsHandler;
 pub use world_model_handler::WorldModelToolsHandler;
 
@@ -219,6 +221,7 @@ pub struct ToolHandlerCollection {
     pub world_model: Option<WorldModelToolsHandler>,
     pub conversation: Option<ConversationToolsHandler>,
     pub developer_interface: Option<DeveloperInterfaceToolsHandler>,
+    pub testing: Option<TestingToolsHandler>,
 }
 
 impl ToolHandlerCollection {
@@ -375,6 +378,14 @@ impl ToolHandlerCollection {
             errors,
             "Developer interface"
         );
+        init_handler!(
+            testing,
+            TestingToolsHandler,
+            context,
+            collection,
+            errors,
+            "Testing"
+        );
 
         let total_tools = collection.count_tools();
         tracing::info!(
@@ -443,6 +454,9 @@ impl ToolHandlerCollection {
         if let Some(ref h) = self.developer_interface {
             count += h.tool_names().len();
         }
+        if let Some(ref h) = self.testing {
+            count += h.tool_names().len();
+        }
         count
     }
 
@@ -470,6 +484,7 @@ impl ToolHandlerCollection {
                 .developer_interface
                 .as_ref()
                 .is_some_and(|h| h.is_healthy())
+            || self.testing.as_ref().is_some_and(|h| h.is_healthy())
     }
 
     /// Get all tools from all handlers as MCP Tool definitions
@@ -527,6 +542,9 @@ impl ToolHandlerCollection {
             tools.extend(h.get_tools());
         }
         if let Some(ref h) = self.developer_interface {
+            tools.extend(h.get_tools());
+        }
+        if let Some(ref h) = self.testing {
             tools.extend(h.get_tools());
         }
         tools
@@ -660,6 +678,13 @@ impl ToolHandlerCollection {
         {
             return Some(tool);
         }
+        if let Some(tool) = self
+            .testing
+            .as_ref()
+            .and_then(|h| h.get_tools().into_iter().find(|t| t.name == name))
+        {
+            return Some(tool);
+        }
         None
     }
 
@@ -704,6 +729,7 @@ impl ToolHandlerCollection {
         try_handler!(self.world_model);
         try_handler!(self.conversation);
         try_handler!(self.developer_interface);
+        try_handler!(self.testing);
 
         tracing::warn!(tool = name, "Tool not found in any handler category");
         Err(HandlerError::ToolNotFound(name.to_string()))

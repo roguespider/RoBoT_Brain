@@ -70,7 +70,7 @@ pub fn apply_learning_feedback(
     strategy_tracker.absorb_refinements(&learning_update.strategy_refinements);
     tracing::debug!(
         "Learning feedback: strategy_tracker has {} reinforced, {} avoided",
-        strategy_tracker.reinforced.len(),
-        strategy_tracker.avoided.len()
+        strategy_tracker.reinforced_count(),
+        strategy_tracker.avoided_count()
     );
 }

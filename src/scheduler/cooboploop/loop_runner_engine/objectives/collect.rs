@@ -1,12 +1,54 @@
 //! Objective collection and evaluation for the CoObOpLoop.
 
+use crate::scheduler::cooboploop::evaluation::GoalEvaluator;
 use crate::scheduler::cooboploop::loop_runner_engine::{LoopRunner, LoopStage};
 use crate::scheduler::cooboploop::{AgentGoal, GoalStatus};
 
 /// Observe current system state before collecting objectives.
+///
+/// Fix 14: Populates a per-cycle environment snapshot (queue depth, capability
+/// summary, hardware availability, knowledge count, strategic objectives) stored
+/// on the runner for downstream stages.
 pub fn observe_state(runner: &mut LoopRunner) -> Result<(), String> {
-    tracing::debug!("observe_state: starting observation phase");
     runner.current_stage = LoopStage::ObserveState;
+
+    let queue_depth = runner.queue_guard().len();
+    let capability_count = runner
+        .capability_registry
+        .lock()
+        .map(|g| g.list().len())
+        .unwrap_or(0);
+    let hardware_available = runner
+        .hardware_discovery
+        .lock()
+        .map(|d| d.detect().is_some())
+        .unwrap_or(false);
+    let knowledge_count = runner.knowledge_store().get_all().len();
+    let strategic_objective_count = runner
+        .strategic_registry
+        .lock()
+        .map(|g| g.list().len())
+        .unwrap_or(0);
+
+    runner.observation_snapshot = Some(
+        crate::scheduler::cooboploop::loop_runner_engine::CycleObservation {
+            queue_depth,
+            capability_count,
+            hardware_available,
+            knowledge_count,
+            strategic_objective_count,
+            observed_at: chrono::Utc::now(),
+        },
+    );
+
+    tracing::debug!(
+        "observe_state: queue={}, capabilities={}, hardware={}, knowledge={}, strategic={}",
+        queue_depth,
+        capability_count,
+        hardware_available,
+        knowledge_count,
+        strategic_objective_count
+    );
     Ok(())
 }
 
@@ -30,7 +72,7 @@ pub fn collect_objectives(runner: &mut LoopRunner) {
         for strategic in active_objectives {
             // Check if this strategic objective is already in the queue.
             let already_queued = runner
-                .objective_queue
+                .queue_guard()
                 .iter()
                 .any(|g| g.title.contains(&strategic.name));
 
@@ -58,7 +100,7 @@ pub fn collect_objectives(runner: &mut LoopRunner) {
                     last_evaluation: None,
                     ..Default::default()
                 };
-                if runner.objective_queue.enqueue(&goal).is_ok() {
+                if runner.queue_guard().enqueue(&goal).is_ok() {
                     tracing::info!("Collected strategic objective: {}", strategic.name);
                 }
             }
@@ -68,8 +110,8 @@ pub fn collect_objectives(runner: &mut LoopRunner) {
     // Discover external opportunities via ObjectiveSourceRegistry (§3.2 / T-COO-40).
     // Wires OpportunityIntake::process() into the cognitive cycle.
     for goal in runner.objective_source_registry.discover_all() {
-        let already_queued = runner.objective_queue.iter().any(|g| g.title == goal.title);
-        if !already_queued && runner.objective_queue.enqueue(&goal).is_ok() {
+        let already_queued = runner.queue_guard().iter().any(|g| g.title == goal.title);
+        if !already_queued && runner.queue_guard().enqueue(&goal).is_ok() {
             tracing::info!("Collected external opportunity: {}", goal.title);
         }
     }
@@ -97,7 +139,7 @@ pub fn generate_learning_objectives(runner: &mut LoopRunner) {
             Vec::new();
 
         // Pending objectives
-        if !runner.objective_queue.is_empty() {
+        if !runner.queue_guard().is_empty() {
             work_categories
                 .push(crate::scheduler::cooboploop::idle::ActivityCategory::PendingObjectives);
         }
@@ -156,14 +198,12 @@ pub fn generate_learning_objectives(runner: &mut LoopRunner) {
 
     // Generate objectives for each useful work category that has pending work.
     // Per CoObOpLoop.md §9: only genuinely detected objectives SHALL enter the queue.
-    // We generate a maintenance/research objective for each category with actual pending items.
-    let mut generated = 0;
-
-    // Only generate objectives when there's actual work to do (not always).
     // Per Architecture §10: "The system MUST NOT generate arbitrary work
     // merely to remain active."
-    if !runner.objective_queue.is_empty() {
-        // There are pending objectives - generate a review objective.
+    let mut generated = 0;
+
+    // Pending objectives → review objective.
+    if !runner.queue_guard().is_empty() {
         let goal = AgentGoal {
             id: uuid::Uuid::new_v4().to_string(),
             title: "Review and process pending objectives".to_string(),
@@ -184,7 +224,164 @@ pub fn generate_learning_objectives(runner: &mut LoopRunner) {
             last_evaluation: None,
             ..Default::default()
         };
-        if runner.objective_queue.enqueue(&goal).is_ok() {
+        if runner.queue_guard().enqueue(&goal).is_ok() {
+            generated += 1;
+        }
+    }
+
+    // System maintenance → maintenance objective when maintenance is not current.
+    let idle_state = &runner.idle_state;
+    if !idle_state.maintenance_current {
+        let goal = AgentGoal {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: "Run system maintenance".to_string(),
+            description: "Idle evaluation: system maintenance is due".to_string(),
+            status: GoalStatus::Discovered,
+            priority: 0.6,
+            source: crate::scheduler::cooboploop::sources::ObjectiveSource::SystemTrigger,
+            expected_value: 0.7,
+            risk: 0.1,
+            learning_value: 0.2,
+            required_capabilities: Vec::new(),
+            dependencies: Vec::new(),
+            deadline: None,
+            execution_history: Vec::new(),
+            completion_state: None,
+            creation_timestamp: Some(chrono::Utc::now()),
+            last_evaluation: None,
+            ..Default::default()
+        };
+        if runner.queue_guard().enqueue(&goal).is_ok() {
+            generated += 1;
+        }
+    }
+
+    // Knowledge gaps → research objective when knowledge gaps exist.
+    if idle_state.knowledge_gaps_count > 0 {
+        // First-class research objective (Fix 9a / CoObOpLoop.md §11):
+        // the stable topic lets create_objective dedupe while pending.
+        if let Ok(mut research_guard) = runner.research_manager.lock() {
+            research_guard.create_objective(
+                "idle-knowledge-gaps".to_string(),
+                crate::scheduler::cooboploop::research::ResearchTrigger::UnavailableInfo,
+                crate::scheduler::cooboploop::research::PersistenceTarget::Both,
+                format!(
+                    "Resolve {} knowledge gap(s) detected by idle evaluation",
+                    idle_state.knowledge_gaps_count
+                ),
+            );
+        }
+        let goal = AgentGoal {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: "Research knowledge gaps".to_string(),
+            description: format!(
+                "Idle evaluation: {} knowledge gap(s) detected",
+                idle_state.knowledge_gaps_count
+            ),
+            status: GoalStatus::Discovered,
+            priority: 0.7,
+            source: crate::scheduler::cooboploop::sources::ObjectiveSource::LearningTarget,
+            expected_value: 0.7,
+            risk: 0.2,
+            learning_value: 0.8,
+            required_capabilities: Vec::new(),
+            dependencies: Vec::new(),
+            deadline: None,
+            execution_history: Vec::new(),
+            completion_state: None,
+            creation_timestamp: Some(chrono::Utc::now()),
+            last_evaluation: None,
+            ..Default::default()
+        };
+        if runner.queue_guard().enqueue(&goal).is_ok() {
+            generated += 1;
+        }
+    }
+
+    // Capability gaps → capability development objective when relevant gaps exist.
+    if idle_state.relevant_capability_gaps {
+        // First-class research objective (Fix 9a): investigate how to close
+        // the capability gap; stable topic bounds duplicate enqueues.
+        if let Ok(mut research_guard) = runner.research_manager.lock() {
+            research_guard.create_objective(
+                "idle-capability-gaps".to_string(),
+                crate::scheduler::cooboploop::research::ResearchTrigger::CapabilityGap,
+                crate::scheduler::cooboploop::research::PersistenceTarget::Both,
+                "Identify capabilities and training needed to close detected gaps".to_string(),
+            );
+        }
+        let goal = AgentGoal {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: "Develop capabilities to close gaps".to_string(),
+            description: "Idle evaluation: relevant capability gaps detected".to_string(),
+            status: GoalStatus::Discovered,
+            priority: 0.75,
+            source: crate::scheduler::cooboploop::sources::ObjectiveSource::ImprovementTarget,
+            expected_value: 0.8,
+            risk: 0.3,
+            learning_value: 0.9,
+            required_capabilities: Vec::new(),
+            dependencies: Vec::new(),
+            deadline: None,
+            execution_history: Vec::new(),
+            completion_state: None,
+            creation_timestamp: Some(chrono::Utc::now()),
+            last_evaluation: None,
+            ..Default::default()
+        };
+        if runner.queue_guard().enqueue(&goal).is_ok() {
+            generated += 1;
+        }
+    }
+
+    // Hardware evaluation → hardware adaptation objective when hardware is inadequate.
+    if idle_state.seconds_since_activity >= idle_state.reevaluation_interval_secs {
+        let goal = AgentGoal {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: "Evaluate hardware adaptation needs".to_string(),
+            description: "Idle evaluation: periodic hardware evaluation".to_string(),
+            status: GoalStatus::Discovered,
+            priority: 0.5,
+            source: crate::scheduler::cooboploop::sources::ObjectiveSource::SystemTrigger,
+            expected_value: 0.6,
+            risk: 0.1,
+            learning_value: 0.4,
+            required_capabilities: Vec::new(),
+            dependencies: Vec::new(),
+            deadline: None,
+            execution_history: Vec::new(),
+            completion_state: None,
+            creation_timestamp: Some(chrono::Utc::now()),
+            last_evaluation: None,
+            ..Default::default()
+        };
+        if runner.queue_guard().enqueue(&goal).is_ok() {
+            generated += 1;
+        }
+    }
+
+    // Long-term planning → strategic objective when active strategic objectives exist.
+    if strategic_objectives.iter().any(|o| o.status == "active") {
+        let goal = AgentGoal {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: "Advance long-term strategic objectives".to_string(),
+            description: "Idle evaluation: advance active strategic objectives".to_string(),
+            status: GoalStatus::Discovered,
+            priority: 0.8,
+            source: crate::scheduler::cooboploop::sources::ObjectiveSource::StrategicObjective,
+            expected_value: 0.85,
+            risk: 0.2,
+            learning_value: 0.7,
+            required_capabilities: Vec::new(),
+            dependencies: Vec::new(),
+            deadline: None,
+            execution_history: Vec::new(),
+            completion_state: None,
+            creation_timestamp: Some(chrono::Utc::now()),
+            last_evaluation: None,
+            ..Default::default()
+        };
+        if runner.queue_guard().enqueue(&goal).is_ok() {
             generated += 1;
         }
     }
@@ -195,23 +392,15 @@ pub fn generate_learning_objectives(runner: &mut LoopRunner) {
 }
 
 /// Return objectives that could not be processed back to the queue.
+/// Fix 18e: delegates to LoopRunner::return_to_queue so the transition
+/// logic lives in exactly one place (no duplicate implementations).
 pub fn return_to_queue(runner: &mut LoopRunner, goals: &[AgentGoal]) -> u32 {
-    let mut count = 0;
-    for goal in goals {
-        if runner
-            .objective_queue
-            .transition(&goal.id, GoalStatus::Discovered)
-            .is_ok()
-        {
-            count += 1;
-        }
-    }
-    count
+    runner.return_to_queue(goals)
 }
 
 /// Enqueue a goal into the objective queue.
 pub fn enqueue(runner: &mut LoopRunner, goal: AgentGoal) -> Result<(), String> {
-    runner.objective_queue.enqueue(&goal).map(|_| ())
+    runner.queue_guard().enqueue(&goal).map(|_| ())
 }
 
 /// Evaluate the objective queue and adjust priorities based on learning feedback.
@@ -220,17 +409,22 @@ pub fn evaluate_queue(runner: &mut LoopRunner) {
     runner.current_stage = LoopStage::EvaluateQueue;
 
     // Apply learning feedback to objective evaluation (§15 / Architecture).
-    // Use capability registry updates and strategy tracker to influence priorities.
+    // Use strategy tracker metadata for priority adjustments.
     let strategy = runner
         .strategy_tracker
         .lock()
         .unwrap_or_else(|p| p.into_inner());
 
     // Get all queued objectives and adjust priorities based on learning.
-    let objectives: Vec<&AgentGoal> = runner.objective_queue.iter().collect();
-    let reinforced: Vec<String> = strategy.reinforced.clone();
-    let avoided: Vec<String> = strategy.avoided.clone();
+    let objectives: Vec<AgentGoal> = runner.queue_guard().iter().cloned().collect();
+    let reinforced: Vec<String> = strategy.reinforced_strategies();
+    let avoided: Vec<String> = strategy.avoided_strategies();
+    let reinforced_count = strategy.reinforced_count();
+    let avoided_count = strategy.avoided_count();
     drop(strategy);
+
+    // Collect priority adjustments, then write them back to the queue (§15 / §4).
+    let mut priority_updates: Vec<(String, f32)> = Vec::new();
 
     for obj in &objectives {
         let mut priority = obj.priority;
@@ -272,13 +466,37 @@ pub fn evaluate_queue(runner: &mut LoopRunner) {
             }
         }
 
+        if priority != obj.priority {
+            priority_updates.push((obj.id.clone(), priority));
+        }
+
         tracing::debug!(
             "evaluate_queue: objective '{}' priority adjusted to {:.2} (learned feedback: {} reinforced, {} avoided)",
             obj.id,
             priority,
-            reinforced.len(),
-            avoided.len()
+            reinforced_count,
+            avoided_count
         );
+    }
+
+    // Write adjusted priorities back to the persistent queue (§4).
+    // Also stamp last_evaluation and populate estimated_cost/resource_requirements.
+    let now = chrono::Utc::now();
+    for (id, priority) in priority_updates {
+        let maybe_goal = runner.queue_guard().get(&id);
+        if let Some(mut goal) = maybe_goal {
+            goal.priority = priority;
+            goal.last_evaluation = Some(now);
+            // Persist estimated cost from priority (higher priority = higher expected cost).
+            goal.estimated_cost = Some(priority * 10.0);
+            // Feed resource requirements from the goal's required capabilities.
+            if goal.resource_requirements.is_empty() {
+                goal.resource_requirements = goal.required_capabilities.clone();
+            }
+            if let Err(e) = runner.queue_guard().update(&id, goal) {
+                tracing::warn!("Failed to write back adjusted priority for {id}: {e}");
+            }
+        }
     }
 
     tracing::debug!(
@@ -292,12 +510,34 @@ pub fn evaluate_queue(runner: &mut LoopRunner) {
 pub fn select_objective(runner: &mut LoopRunner) -> Option<AgentGoal> {
     runner.current_stage = LoopStage::SelectObjective;
 
+    // Wire GoalEvaluator for priority computation (§5 / T-COO-17 / T-COO-42).
+    // Fix 13: Wire mission and registries so mission_boost fires in-loop.
+    let mut evaluator = GoalEvaluator::default();
+    evaluator.set_mission(runner.mission().to_string());
+    evaluator.set_capability_registry(std::sync::Arc::clone(&runner.capability_registry));
+    evaluator.set_strategic_registry(std::sync::Arc::clone(&runner.strategic_registry));
+
     // Check capability readiness for queued objectives.
     let mut best_goal: Option<AgentGoal> = None;
     let mut best_priority = 0.0;
+    // Fix 18e: goals rejected by a capability/dependency gate while parked in
+    // Evaluating would otherwise zombie there forever; they return to Discovered.
+    let mut gate_failed: Vec<AgentGoal> = Vec::new();
 
-    let queued_goals: Vec<AgentGoal> = runner.objective_queue.iter().cloned().collect();
+    let queued_goals: Vec<AgentGoal> = runner.queue_guard().iter().cloned().collect();
     for goal in &queued_goals {
+        // Selection eligibility per the A.1 state machine: terminal goals are
+        // finished, and Active/Verifying/Deferred goals are in-flight or parked,
+        // so none of them may be re-selected (CoObOpLoop.md sections 4 and 7).
+        if goal.status.is_terminal()
+            || matches!(
+                goal.status,
+                GoalStatus::Active | GoalStatus::Verifying | GoalStatus::Deferred
+            )
+        {
+            continue;
+        }
+
         // Check if we have sufficient capabilities for this goal.
         let cap_check_guard = match runner.capability_registry.lock() {
             Ok(g) => g,
@@ -310,26 +550,31 @@ pub fn select_objective(runner: &mut LoopRunner) -> Option<AgentGoal> {
                 .get(&cap_id_obj)
                 .is_some_and(|a| a.level >= 0.5)
         });
+        drop(cap_check_guard);
 
         // Dependency resolution per spec §20: only select goals whose
         // dependencies are all in Completed status (§4 state transitions).
         let deps_resolved = if goal.dependencies.is_empty() {
             true
         } else {
-            queued_goals.iter().all(|dep_goal| {
-                goal.dependencies.iter().all(|dep_id| {
+            goal.dependencies.iter().all(|dep_id| {
+                queued_goals.iter().any(|dep_goal| {
                     dep_goal.id == *dep_id && dep_goal.status == GoalStatus::Completed
                 })
             })
         };
 
-        if has_capability && deps_resolved && goal.priority > best_priority {
-            best_priority = goal.priority;
-            best_goal = Some(goal.clone());
+        if has_capability && deps_resolved {
+            // Use computed priority from GoalEvaluator (§5) rather than stored priority.
+            let computed_priority = evaluator.compute_priority(goal);
+            if computed_priority > best_priority {
+                best_priority = computed_priority;
+                best_goal = Some(goal.clone());
+            }
         } else if !deps_resolved && goal.status == GoalStatus::Queued {
             // Mark goals with unmet dependencies as Blocked per spec §4
             if let Err(e) = runner
-                .objective_queue
+                .queue_guard()
                 .transition(&goal.id, GoalStatus::Blocked)
             {
                 tracing::warn!("block failed: {e}");
@@ -338,22 +583,63 @@ pub fn select_objective(runner: &mut LoopRunner) -> Option<AgentGoal> {
                 "select_objective: goal '{}' blocked by unmet dependencies",
                 goal.title
             );
+        } else if goal.status == GoalStatus::Evaluating {
+            // Fix 18e: a goal parked in Evaluating failed a capability or
+            // dependency gate; return it to Discovered so it re-enters the
+            // normal evaluation flow on a later cycle (Evaluating->Discovered
+            // is a valid A.1 transition).
+            gate_failed.push(goal.clone());
         }
+    }
+
+    if !gate_failed.is_empty() {
+        let returned = return_to_queue(runner, &gate_failed);
+        tracing::debug!(
+            "select_objective: returned {} gate-failed goal(s) to Discovered",
+            returned
+        );
     }
 
     if let Some(ref selected) = best_goal {
         runner.selected_goal = Some(selected.clone());
-        // Transition the goal status from Discovered to Evaluating.
-        if runner
-            .objective_queue
-            .transition(&selected.id, GoalStatus::Evaluating)
-            .is_ok()
-        {
-            tracing::info!(
-                "select_objective: selected goal '{}' with priority {:.2}",
-                selected.title,
-                selected.priority
-            );
+        // Advance the selected goal along the A.1 state machine so the
+        // execution stage can activate it: Discovered is (re-)evaluated,
+        // Accepted and Blocked (dependencies now resolved) move to the
+        // execution queue; a goal that is already Evaluating or Queued
+        // needs no selection transition.
+        let selection_transition: Option<GoalStatus> = match selected.status {
+            GoalStatus::Discovered => Some(GoalStatus::Evaluating),
+            GoalStatus::Accepted => Some(GoalStatus::Queued),
+            GoalStatus::Blocked => Some(GoalStatus::Queued),
+            _ => None,
+        };
+        match selection_transition {
+            Some(next_status) => {
+                if let Err(e) = runner
+                    .queue_guard()
+                    .transition(&selected.id, next_status.clone())
+                {
+                    tracing::warn!(
+                        "select_objective: transition to {:?} failed for goal '{}': {e}",
+                        next_status,
+                        selected.id
+                    );
+                } else {
+                    tracing::info!(
+                        "select_objective: selected goal '{}' with computed priority {:.2}",
+                        selected.title,
+                        best_priority
+                    );
+                }
+            }
+            None => {
+                tracing::info!(
+                    "select_objective: selected goal '{}' (already {:?}) with computed priority {:.2}",
+                    selected.title,
+                    selected.status,
+                    best_priority
+                );
+            }
         }
     } else {
         tracing::debug!(

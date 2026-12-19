@@ -11,10 +11,11 @@ use super::super::idle::{IdlePhase, IdleState};
 use super::super::learning_feedback::apply_learning_feedback;
 use super::super::queue::{AgentGoal, GoalStatus};
 use super::super::sources::ObjectiveSource;
+use super::super::strategic::{ObjectiveHierarchy, wire_dynamic_hierarchy};
 use super::LoopRunner;
-use super::enums::{CyclePhase, LoopStage};
+use super::enums::CyclePhase;
 use crate::memory::restructure_hierarchy;
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 impl LoopRunner {
     /// Run a single cognitive cycle (Architecture Chapter 23 / T-COO-50).
@@ -24,9 +25,19 @@ impl LoopRunner {
     /// software inspection, research dispatch, strategic objectives, and
     /// autonomous conversation.
     pub fn run_cycle(&mut self) -> Result<(), String> {
+        // Reset post-task evaluation at the start of each cycle (Fix 5) so
+        // vectors don't accumulate and generate_objectives doesn't emit
+        // duplicate goals with fresh UUIDs every cycle.
+        self.post_task_evaluation.reset();
+
         // Reload from persistent queue before cycle to ensure continuity
-        if let Err(e) = self.objective_queue.reload() {
+        if let Err(e) = self.queue_guard().reload() {
             tracing::warn!("Failed to reload objective queue from DB: {e}");
+        }
+
+        // Purge terminal-status goals so the persistent queue stays bounded.
+        if let Err(e) = self.queue_guard().purge_terminal() {
+            tracing::warn!("Failed to purge terminal objectives: {e}");
         }
 
         // Wire idle state evaluation into cycle start (§9-10).
@@ -34,14 +45,15 @@ impl LoopRunner {
         // If no useful work exists and the system is not already active,
         // enter deliberate inactivity instead of running all stages.
         {
-            let mut idle_state = IdleState::new(self.reevaluation_interval_secs);
+            let mut idle_state =
+                IdleState::new(self.reevaluation_interval_secs.load(Ordering::SeqCst));
             idle_state.phase = match self.phase {
                 CyclePhase::Wait => IdlePhase::Waiting,
                 _ => IdlePhase::Active,
             };
-            idle_state.seconds_since_activity = self.heartbeat_secs;
+            idle_state.seconds_since_activity = self.heartbeat_secs.load(Ordering::SeqCst);
             idle_state.objectives_processed = self.task_completion_count;
-            idle_state.queue_empty = self.objective_queue.goals.is_empty();
+            idle_state.queue_empty = self.queue_guard().goals.is_empty();
 
             let strategic: Vec<crate::scheduler::cooboploop::strategic::StrategicObjectiveRecord> =
                 match self.strategic_registry.lock() {
@@ -67,18 +79,6 @@ impl LoopRunner {
             );
         }
 
-        self.current_stage = LoopStage::ObserveState;
-        self.current_stage = LoopStage::CollectObjectives;
-        self.current_stage = LoopStage::EvaluateQueue;
-        self.current_stage = LoopStage::SelectObjective;
-        self.current_stage = LoopStage::Plan;
-        self.current_stage = LoopStage::Execute;
-        self.current_stage = LoopStage::Verify;
-        self.current_stage = LoopStage::RecordExperience;
-        self.current_stage = LoopStage::UpdateKnowledge;
-        self.current_stage = LoopStage::Reflect;
-        self.current_stage = LoopStage::EvaluateCurrentState;
-        self.current_stage = LoopStage::GenerateNewObjectives;
         // Execute full cognitive cycle (architecture compliance)
         if let Err(e) = super::objectives::observe_state(self) {
             tracing::warn!("observe_state failed: {e}");
@@ -89,6 +89,36 @@ impl LoopRunner {
         tracing::debug!("Selected objective: {:?}", selected_goal_result);
         super::planning::plan(self);
         super::execution::execute(self);
+        // Wire the long-term objective hierarchy for this cycle
+        // (CoObOpLoop.md section 19 / T-COO-49):
+        // Mission -> StrategicObjective -> Capability -> Project -> Task ->
+        // Action, rebuilt from persistent sources so completed goals do not
+        // linger in the hierarchy.
+        {
+            let strategic_list = match self.strategic_registry.lock() {
+                Ok(registry) => registry.list().to_vec(),
+                Err(_) => Vec::new(),
+            };
+            let goals = self
+                .queue_guard()
+                .iter()
+                .cloned()
+                .collect::<Vec<AgentGoal>>();
+            let mission_text = match self.mission.lock() {
+                Ok(guard) => guard.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            };
+            let mut hierarchy = ObjectiveHierarchy::build(&mission_text, &strategic_list);
+            wire_dynamic_hierarchy(&mut hierarchy, &goals, self.current_plan.as_ref());
+            self.objective_hierarchy = hierarchy;
+            tracing::debug!(
+                "Objective hierarchy wired: {} root nodes (goal active={})",
+                self.objective_hierarchy.nodes().len(),
+                self.selected_goal
+                    .as_ref()
+                    .is_some_and(|g| g.status == GoalStatus::Active)
+            );
+        }
         super::verification::verify(self);
         super::experience::record_experience(self);
         super::experience::update_knowledge(self);
@@ -96,8 +126,12 @@ impl LoopRunner {
         // Wire learning pipeline into cycle (Section 15 / v0.0.2 Chapter 26):
         // Process experience into LearningUpdate, feed into capability_registry.
         if let Some(ref exp) = self.latest_experience {
-            let learning_update =
-                crate::scheduler::cooboploop::learning_pipeline::LearningPipeline::process(exp);
+            // Fix 16: Delegate to the replaceable learning adapter when available.
+            let learning_update = if let Some(ref adapters) = self.runtime_adapters {
+                adapters.learning.learn(exp)
+            } else {
+                crate::scheduler::cooboploop::learning_pipeline::LearningPipeline::process(exp)
+            };
             // Apply learning feedback: knowledge store, capability registry, strategy tracker (§15).
             let mut cap_guard = match self.capability_registry.lock() {
                 Ok(g) => g,
@@ -108,7 +142,7 @@ impl LoopRunner {
                 Err(poisoned) => poisoned.into_inner(),
             };
             apply_learning_feedback(
-                &self.knowledge_store,
+                self.knowledge_store.as_ref(),
                 &mut cap_guard,
                 &mut strategy_guard,
                 &learning_update,
@@ -151,11 +185,14 @@ impl LoopRunner {
             self.learning_history.push(learning_update.clone());
         }
         super::state_evaluation::evaluate_current_state(self);
+        // Q7 (Fix 5b): snapshot queue depth before objective generation so
+        // "Did the task create additional work?" can be answered honestly.
+        let queue_depth_before_generation = self.queue_guard().len();
         // Wire post-task evaluation results into new objectives (Section 8 / T-COO-31).
         let evaluation = self.post_task_evaluation();
         let new_objectives = evaluation.generate_objectives();
         for obj in &new_objectives {
-            if let Err(e) = self.objective_queue.enqueue(obj) {
+            if let Err(e) = self.queue_guard().enqueue(obj) {
                 tracing::warn!("Failed to enqueue post-task evaluation objective: {e}");
             }
         }
@@ -170,6 +207,21 @@ impl LoopRunner {
         // arbitrary empty goals — per CoObOpLoop.md §10: "MUST NOT generate
         // arbitrary work merely to remain active."
         super::objectives::generate_learning_objectives(self);
+        // Q7 (Fix 5b): answer "Did the task create additional work?" by
+        // recording the queue growth caused by this cycle's objective
+        // generation on the post-task evaluation.
+        {
+            let created_work = self
+                .queue_guard()
+                .len()
+                .saturating_sub(queue_depth_before_generation);
+            if created_work > 0 {
+                self.post_task_evaluation.add_created_work(format!(
+                    "{created_work} objective(s) generated by post-task evaluation"
+                ));
+                tracing::debug!("Q7 answered: {created_work} new objective(s) created");
+            }
+        }
         // Wire self-improvement pipeline into cycle (Section 14 / Section 26.22):
         if let Ok(mut pipeline_guard) = self.self_improvement_pipeline.lock() {
             tracing::debug!("Pipeline stage: {:?}", pipeline_guard.current_stage());
@@ -198,7 +250,7 @@ impl LoopRunner {
                             last_evaluation: None,
                             ..Default::default()
                         };
-                        if let Err(e) = self.objective_queue.enqueue(&objective) {
+                        if let Err(e) = self.queue_guard().enqueue(&objective) {
                             tracing::warn!("Failed to enqueue self-improvement objective: {e}");
                         } else {
                             tracing::info!(
@@ -256,10 +308,6 @@ impl LoopRunner {
                 );
             }
         }
-        if let Ok(research_guard) = self.research_manager.lock() {
-            let research_list = research_guard.list();
-            tracing::debug!("Research objectives: {}", research_list.len());
-        }
         // Run autonomous maintenance tasks (Architecture Chapter 23):
         if let Ok(mut scheduler) = self.maintenance_scheduler.lock() {
             if let Ok(db) = crate::database::sqlite::SqliteDatabase::initialize() {
@@ -288,7 +336,7 @@ impl LoopRunner {
         );
 
         // Hardware-adaptive capability assessment (Section 12 / Section 22):
-        if let Ok(mut discovery) = self.hardware_discovery.lock() {
+        if let Ok(discovery) = self.hardware_discovery.lock() {
             if let Some(profile) = discovery.detect() {
                 tracing::debug!(
                     "Hardware profile: {} cores, {}MB RAM",
@@ -297,7 +345,7 @@ impl LoopRunner {
                 );
                 // Persist hardware profile to DB via HardwareRegistry.
                 if let Some(ref reg) = self.hardware_registry {
-                    let guard = match reg.lock() {
+                    let mut guard = match reg.lock() {
                         Ok(g) => g,
                         Err(poisoned) => poisoned.into_inner(),
                     };
@@ -310,6 +358,34 @@ impl LoopRunner {
                     Err(poisoned) => poisoned.into_inner(),
                 };
                 hw_guard.update_from_hardware_profile(&profile);
+
+                // Fix 11: Hardware-aware runtime selection (§12 stages 4-5).
+                // Use supported_runtimes, available_compute_units, and
+                // current_utilization_percent to make a runtime/model decision.
+                if !profile.supported_runtimes.is_empty() {
+                    let compute_pressure = profile.current_utilization_percent / 100.0;
+                    let has_gpu = profile.gpu_model.is_some();
+                    let compute_units = profile.available_compute_units;
+                    tracing::info!(
+                        target: "runtime_selection",
+                        "Hardware profile: compute_units={compute_units:.1}, \
+                         utilization={:.0}%, gpu={has_gpu}, \
+                         supported_runtimes={:?}",
+                        profile.current_utilization_percent,
+                        profile.supported_runtimes
+                    );
+                    // If utilization is high and compute units are low, prefer
+                    // lighter runtimes (log decision for observability).
+                    if compute_pressure > 0.8 && compute_units < 4.0 {
+                        tracing::warn!(
+                            target: "runtime_selection",
+                            "High utilization ({:.0}%) with low compute units ({compute_units:.1}) - \
+                             prefer lightweight inference runtime",
+                            profile.current_utilization_percent
+                        );
+                    }
+                }
+
                 // Generate hardware_adaptation objectives when inadequate.
                 if profile.cpu_cores < 4 || profile.memory_available_mb < 2048 {
                     let objective = AgentGoal {
@@ -334,7 +410,7 @@ impl LoopRunner {
                         last_evaluation: None,
                         ..Default::default()
                     };
-                    if let Err(e) = self.objective_queue.enqueue(&objective) {
+                    if let Err(e) = self.queue_guard().enqueue(&objective) {
                         tracing::warn!("Failed to enqueue hardware_adaptation objective: {e}");
                     } else {
                         tracing::info!("Hardware_adaptation objective enqueued");
@@ -351,7 +427,7 @@ impl LoopRunner {
                 tracing::debug!("Inspection found {} issues", issues.len());
                 let objectives = Inspector::issues_to_objectives(&issues);
                 for obj in &objectives {
-                    if let Err(e) = self.objective_queue.enqueue(obj) {
+                    if let Err(e) = self.queue_guard().enqueue(obj) {
                         tracing::warn!("Failed to enqueue inspection objective: {e}");
                     }
                 }
@@ -362,11 +438,7 @@ impl LoopRunner {
         }
         // Wire research dispatch into cycle (Section 11 / Section 20):
         if let Ok(mut research_guard) = self.research_manager.lock() {
-            let repo_clone: Option<Arc<dyn crate::memory::repository::MemoryRepository>> =
-                research_guard.memory_repository_ref().cloned();
-            let memory_repo_ref: Option<&dyn crate::memory::repository::MemoryRepository> =
-                repo_clone.as_ref().map(|arc| arc.as_ref());
-            match research_guard.dispatch_next(memory_repo_ref) {
+            match research_guard.dispatch_next() {
                 Ok(id) => tracing::debug!("Research dispatched: {id}"),
                 Err(e) => tracing::debug!("Research dispatch: {e}"),
             }
@@ -407,7 +479,7 @@ impl LoopRunner {
                         last_evaluation: None,
                         ..Default::default()
                     };
-                    if let Err(e) = self.objective_queue.enqueue(&strategic_goal) {
+                    if let Err(e) = self.queue_guard().enqueue(&strategic_goal) {
                         tracing::warn!("Failed to enqueue strategic objective: {e}");
                     } else {
                         tracing::debug!("Strategic objective enqueued: {}", objective.name);
@@ -415,16 +487,13 @@ impl LoopRunner {
                 }
             }
         }
-        if let Ok(reflection_guard) = self.reflection_engine.lock() {
-            drop(reflection_guard);
-        }
         // Check human handler state during the cycle (Architecture Chapter 6)
         let audit = self.human_handler.audit_summary();
         tracing::debug!("Human handler audit: {audit}");
         self.event_tracer.log("Cycle completed");
         self.event_tracer.log_learning_cycle("Cycle reflection");
         // Enter wait when autonomous disabled (Sections 9-10)
-        if self.should_continue() && !self.autonomous_operation_enabled {
+        if self.should_continue() && !self.autonomous_operation_enabled.load(Ordering::SeqCst) {
             self.enter_wait();
         }
         // Wire autonomous conversation generation (Section 6.30):
@@ -435,8 +504,56 @@ impl LoopRunner {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            let topic = "autonomous_reflection";
-            conv.generate_autonomous_turn(topic.to_string());
+
+            // Build rich context for meaningful autonomous reflection
+            let objective_titles: Vec<String> = self
+                .queue_guard()
+                .goals
+                .values()
+                .map(|g| g.title.clone())
+                .take(5)
+                .collect();
+
+            let latest_lessons: Vec<String> = self
+                .latest_experience
+                .as_ref()
+                .map(|e| e.lessons_learned.clone())
+                .unwrap_or_default();
+
+            let latest_outcome: Option<String> = self
+                .latest_experience
+                .as_ref()
+                .map(|e| e.final_outcome.clone());
+
+            let strategy_guard = match self.strategy_tracker.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let successful_strategies = strategy_guard.reinforced_count();
+            let unsuccessful_strategies = strategy_guard.avoided_count();
+            drop(strategy_guard);
+
+            let turn_context = crate::conversation::AutonomousTurnContext {
+                mission: {
+                    match self.mission.lock() {
+                        Ok(guard) => guard.clone(),
+                        Err(poisoned) => poisoned.into_inner().clone(),
+                    }
+                },
+                active_objectives_count: self.queue_guard().goals.len(),
+                active_objective_titles: objective_titles,
+                knowledge_item_count: self.knowledge_store.get_all().len(),
+                latest_experience_title: self.latest_experience.as_ref().map(|e| e.title.clone()),
+                latest_experience_outcome: latest_outcome,
+                latest_lessons,
+                cycle_count: self.cycle_count,
+                system_phase: format!("{:?}", self.phase),
+                topic: "autonomous_reflection".to_string(),
+                successful_strategies,
+                unsuccessful_strategies,
+            };
+
+            conv.generate_autonomous_turn(turn_context);
             tracing::debug!(
                 "Autonomous conversation turn generated, total turns={}",
                 conv.state.turns.len()

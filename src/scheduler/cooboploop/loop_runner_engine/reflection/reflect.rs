@@ -36,9 +36,8 @@ pub fn reflect(runner: &mut LoopRunner) {
                     let strategy = lesson
                         .strip_prefix("Successfully completed: ")
                         .unwrap_or(lesson);
-                    if !tracker.reinforced.contains(&strategy.to_string()) {
-                        tracker.reinforced.push(strategy.to_string());
-                    }
+                    // Record this strategy as successful; creates entry if not exists.
+                    tracker.record_strategy_outcome(strategy, true);
                 }
             }
         }

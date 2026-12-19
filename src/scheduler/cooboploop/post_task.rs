@@ -69,6 +69,22 @@ impl PostTaskEvaluation {
         }
     }
 
+    /// Reset all fields to initial state (Fix 5: prevents vector accumulation
+    /// across cycles that would generate duplicate goals with fresh UUIDs).
+    pub fn reset(&mut self) {
+        self.did_succeed = false;
+        self.verification_confirmed = false;
+        self.unexpected_problems.clear();
+        self.knowledge_gaps.clear();
+        self.new_bugs.clear();
+        self.capability_limitation = None;
+        self.created_work.clear();
+        self.efficiency_score = 0.0;
+        self.future_planning_adjustment = None;
+        self.improvement_opportunity = None;
+        self.risk_adjustments.clear();
+    }
+
     /// Generate new AgentGoal entries from evaluation findings.
     pub fn generate_objectives(&self) -> Vec<AgentGoal> {
         let mut goals = Vec::new();
@@ -103,11 +119,17 @@ impl PostTaskEvaluation {
     }
 
     fn goal_from_description(&self, desc: &str, source_tag: &str) -> AgentGoal {
-        if source_tag.is_empty() {
-            tracing::warn!("source_tag is empty, using default");
-        }
+        // Stable ID: hash of source_tag + description ensures INSERT OR REPLACE
+        // deduplicates instead of creating fresh-UUID spam every cycle.
+        let stable_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            source_tag.hash(&mut hasher);
+            desc.hash(&mut hasher);
+            format!("{:016x}", hasher.finish())
+        };
         AgentGoal {
-            id: format!("post_task_{}", uuid::Uuid::new_v4()),
+            id: format!("post_task_{}", stable_hash),
             title: format!("Post-task: {}", desc.chars().take(60).collect::<String>()),
             description: desc.to_string(),
             status: GoalStatus::Discovered,

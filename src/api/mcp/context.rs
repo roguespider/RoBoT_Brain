@@ -15,6 +15,7 @@ use crate::execution::workflows::engine::WorkflowEngine;
 use crate::experience::bus::ExperienceBus;
 use crate::experience::coordinator::ExperienceCoordinator;
 use crate::experience::evolution::EvolutionEngine;
+use crate::experience::hypothesis::HypothesisEngine;
 use crate::experience::metrics::Metrics;
 use crate::experience::queue::JobQueue;
 use crate::experience::reflection::ReflectionEngine;
@@ -46,6 +47,9 @@ pub struct McpContext {
 
     /// Reflection engine (used by reflection tools)
     pub reflection: Arc<ReflectionEngine>,
+    /// Hypothesis engine sharing the app-wide hypothesis graph
+    /// (wired into the CoObOpLoop research cascade, research_engine.md §2).
+    pub hypothesis_engine: Arc<HypothesisEngine>,
 
     /// Evolution engine
     pub evolution: Arc<EvolutionEngine>,
@@ -130,6 +134,7 @@ impl McpContext {
             coordinator,
             worker_manager,
             reflection_engine: reflection,
+            hypothesis_engine,
             evolution_engine: evolution,
             scheduler,
             metrics,
@@ -168,6 +173,7 @@ impl McpContext {
             coordinator,
             worker_manager,
             reflection,
+            hypothesis_engine,
             evolution,
             scheduler,
             metrics,

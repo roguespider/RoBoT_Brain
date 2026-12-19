@@ -5,6 +5,7 @@ pub mod autonomy;
 pub mod evaluation;
 pub mod goals;
 pub mod hardware_inspection;
+pub mod human_actions;
 pub mod idle_research;
 pub mod loop_control;
 
@@ -13,6 +14,7 @@ pub use autonomy::*;
 pub use evaluation::*;
 pub use goals::*;
 pub use hardware_inspection::*;
+pub use human_actions::*;
 pub use idle_research::*;
 pub use loop_control::*;
 

@@ -1,0 +1,266 @@
+//! CoObOpLoop MCP tool handler — handler struct and constructor.
+//!
+//! The `ToolHandler` implementation (tool listing, health check, and the
+//! dispatch match over all cooboploop tools) lives in the sibling `dispatch`
+//! module; this split keeps each file under the large-file gate limit.
+
+use std::sync::{Arc, Mutex};
+
+use crate::scheduler::cooboploop::evaluation::PriorityPolicyRegistry;
+use crate::scheduler::cooboploop::queue::ObjectiveQueue;
+
+mod dispatch;
+
+#[derive(Clone)]
+pub struct CooboploopToolsHandler {
+    queue: Arc<Mutex<ObjectiveQueue>>,
+    policy_registry: Arc<Mutex<PriorityPolicyRegistry>>,
+    capability_registry: Arc<Mutex<crate::scheduler::cooboploop::capability::CapabilityRegistry>>,
+    objective_source_registry:
+        Arc<Mutex<crate::scheduler::cooboploop::sources::ObjectiveSourceRegistry>>,
+    loop_runner: Arc<Mutex<crate::scheduler::cooboploop::loop_runner_engine::LoopRunner>>,
+    research_manager: Arc<Mutex<crate::scheduler::cooboploop::research::ResearchManager>>,
+    hardware_discovery: Arc<Mutex<crate::scheduler::cooboploop::hardware::HardwareDiscovery>>,
+    hardware_registry: Arc<Mutex<crate::scheduler::cooboploop::hardware::HardwareRegistry>>,
+    self_improvement_pipeline:
+        Arc<Mutex<crate::scheduler::cooboploop::self_improvement::SelfImprovementPipeline>>,
+    pending_opportunities: Arc<Mutex<Vec<crate::scheduler::cooboploop::opportunity::IntakeResult>>>,
+    strategic_registry:
+        Arc<Mutex<crate::scheduler::cooboploop::strategic::StrategicObjectiveRegistry>>,
+    mission: Arc<Mutex<String>>,
+    /// Durable mission backing (Fix 13): survives restarts via loop_state.
+    mission_store: crate::scheduler::cooboploop::mission::MissionStore,
+    runtime_adapters: Arc<crate::scheduler::cooboploop::llm_provider::DefaultRuntimeAdapters>,
+}
+
+impl CooboploopToolsHandler {
+    pub fn new(
+        context: Arc<crate::api::mcp::McpContext>,
+    ) -> Result<Self, crate::api::mcp::handlers::HandlerInitError> {
+        let database_path = context.database.path().to_string_lossy().to_string();
+        let objective_queue = ObjectiveQueue::open(&database_path).map_err(|error| {
+            crate::api::mcp::handlers::HandlerInitError::new("cooboploop", &error)
+        })?;
+        // Shared objective queue: one in-memory map with a single durable
+        // backing, shared between this handler and the LoopRunner.
+        let shared_objective_queue: Arc<Mutex<ObjectiveQueue>> =
+            Arc::new(Mutex::new(objective_queue));
+        let hardware_registry =
+            crate::scheduler::cooboploop::hardware::HardwareRegistry::open(&database_path)
+                .map_err(|error| {
+                    crate::api::mcp::handlers::HandlerInitError::new("cooboploop", &error)
+                })?;
+        let strategic_registry =
+            crate::scheduler::cooboploop::strategic::StrategicObjectiveRegistry::open(
+                &database_path,
+            )
+            .map_err(|error| {
+                crate::api::mcp::handlers::HandlerInitError::new("cooboploop", &error)
+            })?;
+        // Shared strategic registry: one DB-backed instance observed by both
+        // the handler tools and the loop runner (registry-split root cause).
+        let strategic_registry_arc = Arc::new(Mutex::new(strategic_registry));
+        let runtime_adapters = Arc::new(
+            crate::scheduler::cooboploop::llm_provider::DefaultRuntimeAdapters::new(
+                context.database.as_ref().clone(),
+            ),
+        );
+        let capability_registry = crate::scheduler::cooboploop::init(&database_path);
+        let capability_registry_arc = Arc::new(Mutex::new(capability_registry));
+        // Initialize shared ObjectiveSourceRegistry (§3 / T-COO-40)
+        let objective_source_registry = Arc::new(Mutex::new(
+            crate::scheduler::cooboploop::sources::ObjectiveSourceRegistry::init(),
+        ));
+        // Wire cooboploop tool registration
+        let mut reg = crate::api::bridge::tools::ToolRegistry::new();
+        crate::api::bridge::tools::cooboploop::register_cooboploop_tools(&mut reg);
+        let mut policy_reg = PriorityPolicyRegistry::default();
+        // Wire current_policy / set_policy by reading and setting
+        let current_policy = policy_reg.current_policy();
+        let current_display = format!("{:?}", current_policy);
+        policy_reg.set_policy(Box::new(
+            crate::scheduler::cooboploop::evaluation::ConservativePriorityPolicy,
+        ));
+        let updated_policy = policy_reg.current_policy();
+        let updated_display = format!("{:?}", updated_policy);
+        tracing::debug!(
+            "Policy wired: current={}, updated={}",
+            current_display,
+            updated_display
+        );
+        // Create the loop runner with its default experience coordinator
+        let mut loop_runner = crate::scheduler::cooboploop::loop_runner_engine::LoopRunner::new();
+        // Share the single ObjectiveQueue instance between the handler and the
+        // loop runner (single in-memory map, one durable backing).
+        loop_runner.set_objective_queue(std::sync::Arc::clone(&shared_objective_queue));
+        // Share the handler's registries and the app knowledge store with the
+        // loop runner so both sides observe a single source of truth.
+        loop_runner.set_strategic_registry(std::sync::Arc::clone(&strategic_registry_arc));
+        loop_runner.set_capability_registry(std::sync::Arc::clone(&capability_registry_arc));
+        loop_runner.set_knowledge_store(std::sync::Arc::clone(&context.knowledge));
+        // Provide the durable experience database so plan() references real
+        // past experiences by UUID (Fix 12 / CoObOpLoop.md §15).
+        loop_runner.set_experience_database(context.database.as_ref().clone());
+        // Wire the APP's experience coordinator into the loop runner (§15).
+        // The app coordinator uses the shared ExperienceBus that the EventSubscriber
+        // listens to, so loop experiences reach the learning pipeline and get persisted.
+        loop_runner.set_experience_coordinator(std::sync::Arc::clone(&context.coordinator));
+        // Wire the mission into the loop runner (§19 / T-COO-12). Load the
+        // persisted mission first so it survives restarts (Fix 13).
+        let mission_store = crate::scheduler::cooboploop::mission::MissionStore::new(
+            std::sync::Arc::clone(&context.database),
+        );
+        let persisted_mission = mission_store.load();
+        loop_runner.set_mission(persisted_mission.clone());
+        let mission_ref = loop_runner.mission();
+        tracing::debug!(mission = %mission_ref, "Mission wired into loop runner");
+        // Wire replaceable runtime adapters into the loop runner (Fix 16 / §22).
+        // Swapping these adapters changes loop behavior without modifying loop code.
+        loop_runner.set_runtime_adapters(std::sync::Arc::clone(&runtime_adapters));
+        // Wire the skill executor for autonomous skill refinement (§32)
+        let skill_executor = std::sync::Arc::clone(&context.skill_executor);
+        loop_runner.set_skill_executor(skill_executor);
+        tracing::debug!("Skill executor wired into loop runner for autonomous skill refinement");
+        // Wire the hardware registry for DB-backed profile persistence (§12 / §22).
+        let hardware_registry_arc = Arc::new(Mutex::new(hardware_registry));
+        loop_runner.set_hardware_registry(Arc::clone(&hardware_registry_arc));
+        tracing::debug!("Hardware registry wired into loop runner for DB persistence");
+        // Wire the memory repository into research manager (§11 / Architecture).
+        let memory_repo: Arc<dyn crate::memory::repository::MemoryRepository> = Arc::new(
+            crate::memory::repository::SqliteMemoryRepository::new((*context.database).clone()),
+        );
+        // Wire memory repository into loop_runner's research_manager (Section 11).
+        loop_runner.set_memory_repository_for_research(Arc::clone(&memory_repo));
+        tracing::debug!("Memory repository wired into loop_runner research manager");
+        // Wire the 9-tier confidence cascade dependencies into the loop's
+        // research manager (Fix 9d / research_engine.md §2) so dispatch_next
+        // runs the real cascade instead of the unconditional fallback.
+        {
+            let mut rm = match loop_runner.research_manager.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            rm.set_knowledge_store(std::sync::Arc::clone(&context.knowledge));
+            rm.set_permanent_memory(std::sync::Arc::clone(&context.permanent_memory));
+            rm.set_world_model(std::sync::Arc::clone(&context.world_model));
+            rm.set_hypothesis_engine(std::sync::Arc::clone(&context.hypothesis_engine));
+            rm.set_reflection_engine(std::sync::Arc::clone(&context.reflection));
+        }
+        tracing::debug!("9-tier cascade dependencies wired into loop research manager");
+        // Wire research pipeline for dispatching research objectives (§11).
+        let providers = crate::research::adapter_registry::all_providers();
+        let pipeline =
+            std::sync::Arc::new(crate::research::pipeline::ResearchPipeline::new(providers));
+        loop_runner.set_research_pipeline(Arc::clone(&pipeline));
+        tracing::debug!("Research pipeline wired into loop_runner research manager");
+        // Set tokio handle for async research dispatch.
+        loop_runner.set_tokio_handle(tokio::runtime::Handle::current());
+        tracing::debug!("Tokio handle set for async research dispatch");
+        // Fix 18a/18i: inject shared runtime references into BOTH objective
+        // source registries (handler-side for MCP discovery tools, runner-side
+        // for in-cycle collection) so external intake uses the shared capability
+        // registry, knowledge-store deduplication, and queue-aware dependencies.
+        {
+            let mut handler_sources = match objective_source_registry.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            handler_sources.inject_shared_refs(
+                Some(std::sync::Arc::clone(&capability_registry_arc)),
+                Some(std::sync::Arc::clone(&context.knowledge)),
+                Some(std::sync::Arc::clone(&shared_objective_queue)),
+            );
+        }
+        loop_runner.inject_shared_objective_source_refs(
+            Some(std::sync::Arc::clone(&capability_registry_arc)),
+            Some(std::sync::Arc::clone(&context.knowledge)),
+            Some(std::sync::Arc::clone(&shared_objective_queue)),
+        );
+        tracing::debug!("Shared references injected into objective source providers");
+        // Also wire into handler's research_manager for MCP tool direct access.
+        let mut research_mgr = crate::scheduler::cooboploop::research::ResearchManager::new();
+        research_mgr.set_memory_repository(Arc::clone(&memory_repo));
+        tracing::debug!("Memory repository wired into handler research manager");
+        research_mgr.set_capability_registry(Arc::clone(&capability_registry_arc));
+        tracing::debug!("Capability registry wired into handler research manager");
+        // Mirror the cascade dependencies into the handler-side research
+        // manager so MCP-triggered research uses the same 9-tier gate.
+        research_mgr.set_knowledge_store(Arc::clone(&context.knowledge));
+        research_mgr.set_permanent_memory(Arc::clone(&context.permanent_memory));
+        research_mgr.set_world_model(Arc::clone(&context.world_model));
+        research_mgr.set_hypothesis_engine(Arc::clone(&context.hypothesis_engine));
+        research_mgr.set_reflection_engine(Arc::clone(&context.reflection));
+        // Wire the same research pipeline into handler's research_manager (§11).
+        research_mgr.set_research_pipeline(Arc::clone(&pipeline));
+        tracing::debug!("Research pipeline wired into handler research manager");
+        // Start the autonomous cognitive loop (§20-21) and spawn its background thread.
+        // This ensures a single LoopRunner instance that is both MCP-controllable and
+        // autonomously running, rather than a separate orphaned instance from App::run.
+        //
+        // CRITICAL FIX: The background task must NOT hold the Mutex lock while
+        // running the continuous loop, otherwise all MCP tool calls will deadlock.
+        // Solution: Use std::mem::take to extract the LoopRunner from the Mutex,
+        // run the continuous loop with the extracted runner, then restore it.
+        loop_runner.start();
+        let loop_runner_arc = Arc::new(Mutex::new(loop_runner));
+
+        // Clone the Arc for the background task.
+        let runner_for_background = Arc::clone(&loop_runner_arc);
+        tokio::task::spawn_blocking(move || {
+            // CRITICAL: Extract the LoopRunner from the mutex using std::mem::take.
+            // This leaves a default-constructed LoopRunner in place, so MCP tool
+            // queries won't deadlock while the background task runs.
+            let mut runner = {
+                let mut guard = match runner_for_background.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                std::mem::take(&mut *guard)
+            };
+            // Drop the guard before running the continuous loop
+
+            // Run the continuous loop - this runs until should_continue returns false
+            // The LoopRunner is owned here, so no lock is held
+            if let Err(e) = runner.run_continuous_sync() {
+                tracing::warn!("Continuous cognitive loop error: {e}");
+            }
+            tracing::info!("Continuous cognitive loop stopped");
+
+            // Restore the LoopRunner to the Arc<Mutex<>> so MCP tools can access it
+            if let Ok(mut guard) = runner_for_background.lock() {
+                *guard = runner;
+            }
+        });
+        // Share the self-improvement pipeline between handler and loop runner (Fix 8).
+        // This ensures the configured modification boundary constrains loop execution.
+        let self_improvement_pipeline = Arc::new(Mutex::new(
+            crate::scheduler::cooboploop::self_improvement::SelfImprovementPipeline::new(),
+        ));
+        {
+            let mut runner_guard = match loop_runner_arc.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            runner_guard.set_self_improvement_pipeline(Arc::clone(&self_improvement_pipeline));
+        }
+
+        Ok(Self {
+            hardware_registry: Arc::clone(&hardware_registry_arc),
+            queue: shared_objective_queue,
+            policy_registry: Arc::new(Mutex::new(policy_reg)),
+            capability_registry: Arc::clone(&capability_registry_arc),
+            objective_source_registry,
+            loop_runner: loop_runner_arc,
+            research_manager: Arc::new(Mutex::new(research_mgr)),
+            hardware_discovery: Arc::new(Mutex::new(
+                crate::scheduler::cooboploop::hardware::HardwareDiscovery::new(),
+            )),
+            self_improvement_pipeline,
+            pending_opportunities: Arc::new(Mutex::new(Vec::new())),
+            strategic_registry: Arc::clone(&strategic_registry_arc),
+            mission: Arc::new(Mutex::new(persisted_mission)),
+            mission_store,
+            runtime_adapters,
+        })
+    }
+}

@@ -1,4 +1,5 @@
 use serde_json;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use crate::api::bridge::tools::ToolOutput;
@@ -176,6 +177,7 @@ pub async fn execute_cooboploop_get_loop_status(
         "status": status_str,
         "cycles_completed": cycles,
         "max_cycles": max_cycles,
+        "cognitive_completions": runner.cognitive_completion_count,
         "current_stage": stage,
         "cognitive_stage": cognitive_stage,
         "cycle_summary": summary,
@@ -228,8 +230,8 @@ pub async fn execute_cooboploop_step_loop(
         return ToolOutput::success(serde_json::json!({
             "message": if resumed { "Heartbeat resumed and cycle executed" } else { "Heartbeat waiting" },
             "status": if resumed { "resumed" } else { "waiting" },
-            "heartbeat_seconds": runner.heartbeat_secs,
-            "reevaluation_interval_secs": runner.reevaluation_interval_secs,
+            "heartbeat_seconds": runner.heartbeat_secs.load(Ordering::SeqCst),
+            "reevaluation_interval_secs": runner.reevaluation_interval_secs.load(Ordering::SeqCst),
             "phase": format!("{:?}", runner.phase),
             "cycles_completed": runner.cycle_count(),
         }));

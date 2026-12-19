@@ -21,10 +21,10 @@ use super::super::strategic::StrategicObjectiveRegistry;
 
 use crate::conversation::AutonomousConversation;
 use crate::experience::coordinator::ExperienceCoordinator;
-use crate::experience::reflection::ReflectionEngine;
 use crate::experience::types::Experience;
 use crate::planning::engine::types::Plan;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::config::LoopRunnerConfig;
 use super::enums::{CognitiveCycleStage, CyclePhase, LoopStage};
@@ -36,54 +36,34 @@ use crate::scheduler::cooboploop::Inspector;
 use crate::scheduler::cooboploop::hardware::HardwareDiscovery;
 use crate::workers::MaintenanceScheduler;
 
-/// Strategy tracker: records reinforced and avoided strategies from learning feedback (Section 15).
-pub struct StrategyTracker {
-    pub reinforced: Vec<String>,
-    pub avoided: Vec<String>,
-}
-
-impl StrategyTracker {
-    pub fn new() -> Self {
-        Self {
-            reinforced: Vec::new(),
-            avoided: Vec::new(),
-        }
-    }
-
-    /// Add strategy refinements from learning update (Section 15).
-    pub fn absorb_refinements(&mut self, refinements: &[String]) {
-        for r in refinements {
-            if r.starts_with("reinforce: ") {
-                let strategy = r.strip_prefix("reinforce: ").unwrap_or(r);
-                if !self.reinforced.contains(&strategy.to_string()) {
-                    self.reinforced.push(strategy.to_string());
-                }
-            } else if r.starts_with("avoid: ") {
-                let strategy = r.strip_prefix("avoid: ").unwrap_or(r);
-                if !self.avoided.contains(&strategy.to_string()) {
-                    self.avoided.push(strategy.to_string());
-                }
-            }
-        }
-    }
-}
-
-impl Default for StrategyTracker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+use super::strategy_tracker::StrategyTracker;
 
 /// Main loop controller (Section 23 / T-COO-50).
+/// Process-wide stop flag for the autonomous CoObOpLoop background task.
+///
+/// The background task runs with the LoopRunner value extracted from the
+/// handler's `Arc<Mutex<LoopRunner>>` (via `std::mem::take` in
+/// `CooboploopToolsHandler::new`), so MCP control tools that lock the mutex
+/// cannot signal the running task directly. This shared flag lets
+/// `cooboploop_stop_loop` and deployment graceful shutdown halt the loop
+/// without holding the runner's mutex.
+pub fn loop_stop_flag() -> &'static Arc<AtomicBool> {
+    static FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+    FLAG.get_or_init(|| Arc::new(AtomicBool::new(false)))
+}
+
 pub struct LoopRunner {
     pub current_stage: LoopStage,
     pub(crate) cycle_count: u32,
-    pub(crate) should_continue: bool,
-    pub max_cycles: u32,
-    pub(crate) autonomous_operation_enabled: bool,
+    /// Interior-mutable control-plane state (Fix 18b): shared cells so MCP
+    /// mutations reach the live loop even while the background task owns the
+    /// extracted runner instance (mem::take leaves a placeholder behind).
+    pub(crate) should_continue: Arc<AtomicBool>,
+    pub max_cycles: Arc<AtomicU32>,
+    pub(crate) autonomous_operation_enabled: Arc<AtomicBool>,
     pub phase: CyclePhase,
-    pub heartbeat_secs: u64,
-    pub reevaluation_interval_secs: u64,
+    pub heartbeat_secs: Arc<AtomicU64>,
+    pub reevaluation_interval_secs: Arc<AtomicU64>,
     pub task_completion_count: u32,
     pub cognitive_completion_count: u32,
     pub(crate) latest_experience: Option<Experience>,
@@ -92,13 +72,13 @@ pub struct LoopRunner {
     pub(crate) event_tracer: EventTracer,
     pub(crate) post_task_evaluation: PostTaskEvaluation,
     pub(crate) idle_state: IdleState,
-    pub(crate) self_improvement_pipeline: Mutex<SelfImprovementPipeline>,
+    pub(crate) self_improvement_pipeline: Arc<Mutex<SelfImprovementPipeline>>,
     pub(crate) research_manager: Mutex<ResearchManager>,
     pub(crate) capability_registry:
         Arc<Mutex<crate::scheduler::cooboploop::capability::CapabilityRegistry>>,
     pub(crate) objective_source_registry: ObjectiveSourceRegistry,
     pub experience_coordinator: Option<Arc<ExperienceCoordinator>>,
-    pub objective_queue: queue::ObjectiveQueue,
+    pub objective_queue: Arc<Mutex<queue::ObjectiveQueue>>,
     pub(crate) human_handler: HumanActionHandler,
     pub(crate) selected_goal: Option<AgentGoal>,
     pub current_plan: Option<Plan>,
@@ -109,9 +89,9 @@ pub struct LoopRunner {
     pub(crate) skill_executor: Option<Arc<crate::execution::skills::executor::SkillExecutor>>,
     pub(crate) strategic_registry:
         Arc<Mutex<crate::scheduler::cooboploop::strategic::StrategicObjectiveRegistry>>,
-    pub(crate) reflection_engine: Arc<Mutex<ReflectionEngine>>,
     pub(crate) strategic_learning_engine: StrategicLearningEngine,
-    pub(crate) mission: String,
+    /// Mission in a shared cell (Fix 18b): MCP set_mission reaches the live loop.
+    pub(crate) mission: Arc<Mutex<String>>,
     /// Autonomous background agent manager (Section 3.8 / Architecture).
     pub autonomous_agent_manager: Arc<Mutex<AutonomousAgentManager>>,
     /// Autonomous maintenance scheduler (Section 23.6.5 / Architecture Chapter 23).
@@ -124,11 +104,41 @@ pub struct LoopRunner {
     /// Software/system inspection engine (Section 13 / Architecture).
     pub(crate) inspector: Mutex<Inspector>,
     /// Knowledge store for learning feedback (Section 15: Knowledge Update).
-    pub(crate) knowledge_store: KnowledgeStore,
+    pub(crate) knowledge_store: Arc<KnowledgeStore>,
+    /// Durable experience database backing plan-time experience references
+    /// (Fix 12: planning cites real prior experiences by UUID).
+    pub(crate) experience_database: Option<crate::database::sqlite::SqliteDatabase>,
     /// Memory hierarchy for autonomous promotion/compression/forgetting (Architecture §14).
     pub(crate) memory_hierarchy: MemoryHierarchy,
     /// Strategy tracker for learning feedback (Section 15: Strategy Refinement).
     pub(crate) strategy_tracker: Mutex<StrategyTracker>,
+    /// Persistent long-term objective hierarchy wired each cycle
+    /// (CoObOpLoop.md section 19 / T-COO-49).
+    pub(crate) objective_hierarchy: crate::scheduler::cooboploop::strategic::ObjectiveHierarchy,
+    /// Per-cycle environment snapshot populated by observe_state (Fix 14).
+    pub(crate) observation_snapshot: Option<CycleObservation>,
+    /// Replaceable runtime adapters (Fix 16 / Architecture §22).
+    /// When set, plan() and the learning step delegate to these adapters
+    /// instead of using hardcoded in-tree implementations.
+    pub(crate) runtime_adapters:
+        Option<Arc<crate::scheduler::cooboploop::llm_provider::DefaultRuntimeAdapters>>,
+}
+
+/// Per-cycle environment snapshot (Fix 14 / CoObOpLoop.md §7 OBSERVE).
+#[derive(Debug, Clone)]
+pub struct CycleObservation {
+    /// Number of goals in the queue.
+    pub queue_depth: usize,
+    /// Number of capabilities registered.
+    pub capability_count: usize,
+    /// Whether hardware profile was available.
+    pub hardware_available: bool,
+    /// Knowledge store item count.
+    pub knowledge_count: usize,
+    /// Number of strategic objectives.
+    pub strategic_objective_count: usize,
+    /// Timestamp of this observation.
+    pub observed_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl Default for LoopRunner {
@@ -154,33 +164,32 @@ impl LoopRunner {
         let mut instance = Self {
             current_stage: LoopStage::ObserveState,
             cycle_count: 0,
-            should_continue: true,
-            max_cycles: 100,
-            autonomous_operation_enabled: true,
+            should_continue: Arc::new(AtomicBool::new(true)),
+            max_cycles: Arc::new(AtomicU32::new(100)),
+            autonomous_operation_enabled: Arc::new(AtomicBool::new(true)),
             phase: CyclePhase::Observe,
-            heartbeat_secs: 0,
-            reevaluation_interval_secs: 60,
+            heartbeat_secs: Arc::new(AtomicU64::new(0)),
+            reevaluation_interval_secs: Arc::new(AtomicU64::new(60)),
             task_completion_count: 0,
             cognitive_completion_count: 0,
             latest_experience: None,
             learning_history: Vec::new(),
             event_tracer: EventTracer::new(),
             experience_coordinator: coordinator,
-            objective_queue: queue::ObjectiveQueue::new(),
+            objective_queue: Arc::new(Mutex::new(queue::ObjectiveQueue::new())),
             human_handler: HumanActionHandler::new(),
             selected_goal: None,
             current_plan: None,
             execution_result: None,
             post_task_evaluation: PostTaskEvaluation::new(),
             idle_state: IdleState::new(60),
-            self_improvement_pipeline: Mutex::new(SelfImprovementPipeline::new()),
+            self_improvement_pipeline: Arc::new(Mutex::new(SelfImprovementPipeline::new())),
             research_manager: Mutex::new(research_manager),
             capability_registry: capability_registry_arc,
             objective_source_registry: ObjectiveSourceRegistry::init(),
             strategic_registry: Arc::new(Mutex::new(StrategicObjectiveRegistry::new())),
-            reflection_engine: Arc::new(Mutex::new(ReflectionEngine::new())),
             strategic_learning_engine: StrategicLearningEngine::new(),
-            mission: "Mission".to_string(),
+            mission: Arc::new(Mutex::new("Mission".to_string())),
             autonomous_conversation: Mutex::new(AutonomousConversation::new()),
             skill_executor: None,
             autonomous_agent_manager: Arc::new(Mutex::new(AutonomousAgentManager::new())),
@@ -188,9 +197,14 @@ impl LoopRunner {
             hardware_discovery: Mutex::new(HardwareDiscovery::new()),
             hardware_registry: None,
             inspector: Mutex::new(Inspector::new()),
-            knowledge_store: KnowledgeStore::new(10000),
+            knowledge_store: Arc::new(KnowledgeStore::new(10000)),
+            experience_database: None,
             memory_hierarchy: MemoryHierarchy::new(),
             strategy_tracker: Mutex::new(StrategyTracker::new()),
+            objective_hierarchy:
+                crate::scheduler::cooboploop::strategic::ObjectiveHierarchy::default(),
+            observation_snapshot: None,
+            runtime_adapters: None,
         };
         config.apply_to(&mut instance);
         instance
@@ -203,8 +217,42 @@ impl LoopRunner {
         Some(Arc::new(ExperienceCoordinator::new(scorer, bus, metrics)))
     }
 
-    pub fn set_objective_queue(&mut self, queue: queue::ObjectiveQueue) {
+    /// Replace the objective queue with a shared instance so the MCP handler
+    /// and the loop runner use a single in-memory map with one durable backing.
+    pub fn set_objective_queue(&mut self, queue: Arc<Mutex<queue::ObjectiveQueue>>) {
         self.objective_queue = queue;
+    }
+
+    /// Inject shared runtime references into the objective source providers
+    /// (Fix 18a / Fix 18i): the shared capability registry replaces the
+    /// fresh-empty fallback in external intake, the knowledge store enables
+    /// processed-opportunity deduplication, and the objective queue lets
+    /// intake derive dependencies/compatibility against current objectives.
+    pub fn inject_shared_objective_source_refs(
+        &mut self,
+        capability_registry: Option<
+            Arc<Mutex<crate::scheduler::cooboploop::capability::CapabilityRegistry>>,
+        >,
+        knowledge_store: Option<Arc<crate::knowledge::store::KnowledgeStore>>,
+        objective_queue: Option<Arc<Mutex<queue::ObjectiveQueue>>>,
+    ) {
+        self.objective_source_registry.inject_shared_refs(
+            capability_registry,
+            knowledge_store,
+            objective_queue,
+        );
+    }
+
+    /// Acquire a short-lived guard on the shared objective queue.
+    ///
+    /// This is the single lock point for every objective-queue access. The
+    /// guard must never be held across an `.await` point; keep it in the
+    /// tightest possible scope (typically a single statement).
+    pub fn queue_guard(&self) -> std::sync::MutexGuard<'_, queue::ObjectiveQueue> {
+        match self.objective_queue.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
     }
 
     pub fn set_experience_coordinator(&mut self, coordinator: Arc<ExperienceCoordinator>) {
@@ -219,31 +267,116 @@ impl LoopRunner {
         self.hardware_registry = Some(registry);
     }
 
-    /// Get a reference to the knowledge store (Section 15).
-    pub fn knowledge_store(&self) -> &KnowledgeStore {
-        &self.knowledge_store
+    /// Get a handle to the shared knowledge store (Section 15).
+    ///
+    /// The store is shared with the MCP handler (single source of truth),
+    /// so a clone of the handle is returned to keep the call site borrow-free.
+    pub fn knowledge_store(&self) -> Arc<KnowledgeStore> {
+        Arc::clone(&self.knowledge_store)
+    }
+
+    /// Replace the strategic registry with the handler's shared DB-backed
+    /// instance so the loop and the MCP tools observe one registry
+    /// (CoObOpLoop.md §19 / registry-split root cause).
+    pub fn set_strategic_registry(&mut self, registry: Arc<Mutex<StrategicObjectiveRegistry>>) {
+        self.strategic_registry = registry;
+    }
+
+    /// Replace the capability registry with the handler's shared DB-backed
+    /// instance. Also propagates to the in-runner research manager so its
+    /// tier-4 capability checks use the same registry.
+    pub fn set_capability_registry(&mut self, registry: Arc<Mutex<CapabilityRegistry>>) {
+        self.capability_registry = Arc::clone(&registry);
+        match self.research_manager.lock() {
+            Ok(mut manager) => manager.set_capability_registry(registry),
+            Err(poisoned) => poisoned.into_inner().set_capability_registry(registry),
+        }
+    }
+
+    /// Replace the knowledge store with the app's shared store so loop
+    /// knowledge writes are visible to the knowledge MCP tools.
+    pub fn set_knowledge_store(&mut self, store: Arc<KnowledgeStore>) {
+        self.knowledge_store = store;
+    }
+
+    /// Provide the durable experience database so plan() can reference real
+    /// past experiences by UUID (Fix 12 / CoObOpLoop.md §15).
+    pub fn set_experience_database(&mut self, database: crate::database::sqlite::SqliteDatabase) {
+        self.experience_database = Some(database);
+    }
+
+    /// Replace the self-improvement pipeline with the handler's shared instance
+    /// so the configured modification boundary constrains loop execution (Fix 8).
+    pub fn set_self_improvement_pipeline(
+        &mut self,
+        pipeline: Arc<
+            Mutex<crate::scheduler::cooboploop::self_improvement::SelfImprovementPipeline>,
+        >,
+    ) {
+        self.self_improvement_pipeline = pipeline;
     }
 
     /// Get strategy refinements from learning feedback (Section 15).
+    /// Returns (reinforced, avoided) pairs for backward compatibility.
     pub fn get_strategy_refinements(&self) -> (Vec<String>, Vec<String>) {
         if let Ok(tracker) = self.strategy_tracker.lock() {
-            (tracker.reinforced.clone(), tracker.avoided.clone())
+            (
+                tracker.reinforced_strategies(),
+                tracker.avoided_strategies(),
+            )
         } else {
             (Vec::new(), Vec::new())
         }
     }
 
+    /// Get strategy recommendations based on a goal/context description.
+    ///
+    /// Uses the strategy tracker to match the context against known strategies
+    /// and returns recommendations sorted by relevance and success rate.
+    pub fn get_strategy_recommendations(&self, context: &str) -> Vec<String> {
+        if let Ok(tracker) = self.strategy_tracker.lock() {
+            tracker.get_strategy_recommendations(context)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Get top recommended strategies by success rate.
+    ///
+    /// Returns the best strategies from both reinforced and avoided maps,
+    /// sorted by success_rate descending.
+    pub fn get_recommended_strategies(&self, limit: usize) -> Vec<String> {
+        if let Ok(tracker) = self.strategy_tracker.lock() {
+            tracker
+                .get_recommended_strategies(limit)
+                .into_iter()
+                .map(|e| e.strategy.clone())
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
     pub fn start(&mut self) {
-        self.should_continue = true;
-        // Set the continue flag; the caller is responsible for invoking
-        // run_continuous_sync() in a background task so the loop does not
-        // block the calling thread.  Per CoObOpLoop.md §20: the loop SHALL
-        // NOT terminate simply because the current objective completed.
+        self.should_continue.store(true, Ordering::SeqCst);
+        // Clearing the global stop flag makes any background task (boot task
+        // or one spawned by cooboploop_start_loop) resume running cycles.
+        loop_stop_flag().store(false, Ordering::SeqCst);
+        // Per CoObOpLoop.md §20: autonomous operation SHALL run continuously
+        // in background without requiring explicit start_loop calls.
+        // The caller (CooboploopToolsHandler::new) is responsible for
+        // spawning this in a background task via tokio::task::spawn_blocking.
         tracing::info!("CoObOpLoop: cognitive loop started (should_continue=true)");
     }
 
     pub fn stop(&mut self) {
-        self.should_continue = false;
+        self.should_continue.store(false, Ordering::SeqCst);
+        // The autonomous background task runs with the LoopRunner extracted
+        // from the handler's Arc<Mutex<>> (see CooboploopToolsHandler::new),
+        // so a stop() on the in-mutex instance would not reach it. The
+        // process-wide stop flag bridges that gap: the background task checks
+        // it between cycles and exits, restoring the runner to the mutex.
+        loop_stop_flag().store(true, Ordering::SeqCst);
     }
 
     pub fn current_stage(&self) -> &LoopStage {
@@ -255,11 +388,12 @@ impl LoopRunner {
     }
 
     pub fn should_continue(&self) -> bool {
-        self.should_continue && self.cycle_count < self.max_cycles
+        self.should_continue.load(Ordering::SeqCst)
+            && (self.cycle_count as u64) < u64::from(self.max_cycles.load(Ordering::SeqCst))
     }
 
     pub fn set_max_cycles(&mut self, v: u32) {
-        self.max_cycles = v;
+        self.max_cycles.store(v, Ordering::SeqCst);
     }
 
     /// Set the skill executor for autonomous skill refinement (Chapter 32).
@@ -308,11 +442,11 @@ impl LoopRunner {
     }
 
     pub fn max_cycles(&self) -> u32 {
-        self.max_cycles
+        self.max_cycles.load(Ordering::SeqCst)
     }
 
     pub fn cycle_summary(&self) -> String {
-        format!("cycles={}/{}", self.cycle_count, self.max_cycles)
+        format!("cycles={}/{}", self.cycle_count, self.max_cycles())
     }
 
     pub fn learning_events(&self) -> &[String] {
@@ -320,7 +454,7 @@ impl LoopRunner {
     }
 
     pub fn is_autonomous(&self) -> bool {
-        self.autonomous_operation_enabled
+        self.autonomous_operation_enabled.load(Ordering::SeqCst)
     }
 
     /// Get the autonomous agent manager for registering/managing agents (Section 3.8).
@@ -333,7 +467,8 @@ impl LoopRunner {
     /// (objective generation, opportunity discovery, etc.) are gated by this flag
     /// in run_autonomous_cycle() but are not all fully operational (see COO-01 through COO-21).
     pub fn set_autonomous(&mut self, enabled: bool) {
-        self.autonomous_operation_enabled = enabled;
+        self.autonomous_operation_enabled
+            .store(enabled, Ordering::SeqCst);
         if enabled {
             tracing::debug!(
                 "Autonomous operation fully activated: all cognitive cycle stages operational"
@@ -342,15 +477,61 @@ impl LoopRunner {
     }
 
     pub fn set_mission(&mut self, mission: String) {
-        self.mission = mission;
+        let mut guard = match self.mission.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = mission;
     }
 
-    pub fn mission(&self) -> &str {
-        &self.mission
+    /// Set the replaceable runtime adapters (Fix 16 / Architecture §22).
+    ///
+    /// When set, plan() delegates to `runtime_adapters.planning.plan(goal)` and
+    /// the learning step delegates to `runtime_adapters.learning.learn(exp)`.
+    /// Swapping adapters changes loop behavior without modifying loop code.
+    pub fn set_runtime_adapters(
+        &mut self,
+        adapters: Arc<crate::scheduler::cooboploop::llm_provider::DefaultRuntimeAdapters>,
+    ) {
+        self.runtime_adapters = Some(adapters);
+    }
+
+    pub fn mission(&self) -> String {
+        match self.mission.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
     }
 
     pub fn selected_goal(&self) -> Option<&AgentGoal> {
         self.selected_goal.as_ref()
+    }
+
+    /// Get the tokio runtime handle for blocking on async operations (Fix 15).
+    ///
+    /// Returns None if no handle has been set via `set_tokio_handle`.
+    pub fn tokio_handle_for_execution(&self) -> Option<tokio::runtime::Handle> {
+        let manager = self
+            .research_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        manager.tokio_handle()
+    }
+
+    /// Check whether all capabilities required by a goal are at sufficient level.
+    ///
+    /// Used by the execution stage as a fallback when no SkillExecutor is wired
+    /// (Fix 15). Returns true when every required capability has level >= 0.5.
+    pub fn all_caps_sufficient(&self, goal: &AgentGoal) -> bool {
+        goal.required_capabilities.iter().all(|cap_id_str| {
+            let cap_id =
+                crate::scheduler::cooboploop::capability::CapabilityId::from_string(cap_id_str);
+            self.capability_registry
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&cap_id))
+                .is_some_and(|a| a.level >= 0.5)
+        })
     }
 
     pub fn current_plan(&self) -> Option<&Plan> {
@@ -362,7 +543,7 @@ impl LoopRunner {
     }
 
     pub fn tick_heartbeat(&mut self) -> bool {
-        self.heartbeat_secs = self.heartbeat_secs.saturating_add(1);
+        self.heartbeat_secs.fetch_add(1, Ordering::SeqCst);
         true
     }
 
@@ -371,12 +552,36 @@ impl LoopRunner {
         self.idle_state.enter_wait();
     }
 
+    /// Periodic idle reevaluation (§9-10 / CoObOpLoop.md).
+    /// When in Wait phase, periodically evaluates for useful work
+    /// based on reevaluation_interval_secs. Per architecture: system
+    /// SHOULD periodically reevaluate state rather than relying only
+    /// on cycle start.
+    pub fn periodic_idle_reevaluation(&mut self) {
+        // Get strategic objectives for evaluation
+        let strategic = match self.strategic_registry.lock() {
+            Ok(reg) => reg.list().to_vec(),
+            Err(_) => Vec::new(),
+        };
+
+        // Perform periodic reevaluation
+        let (work, should_wait) = self.idle_state.periodic_reevaluation(&strategic);
+
+        // If useful work found, transition to active
+        if !work.is_empty() {
+            self.idle_state.phase = super::super::idle::IdlePhase::Active;
+            tracing::info!("Periodic idle reevaluation: useful work found — {:?}", work);
+        } else if should_wait {
+            tracing::debug!("Periodic idle reevaluation: still waiting");
+        }
+    }
+
     /// Return objectives back to the queue (Section 4 / T-COO-31).
     pub fn return_to_queue(&mut self, goals: &[AgentGoal]) -> u32 {
         let mut count = 0;
         for goal in goals {
             if self
-                .objective_queue
+                .queue_guard()
                 .transition(&goal.id, queue::GoalStatus::Discovered)
                 .is_ok()
             {
@@ -399,13 +604,36 @@ impl LoopRunner {
         if let Err(e) = self.dispatch_research() {
             tracing::debug!("Research dispatch skipped: {e}");
         }
-        // Continuous loop: run cycles until should_continue returns false.
+        // Continuous loop: run cycles until should_continue returns false or
+        // the global stop flag is set (cooboploop_stop_loop / graceful shutdown).
         // Per CoObOpLoop.md §20: the loop SHALL NOT terminate simply because
         // the current objective completed.
-        while self.should_continue() {
+        while self.should_continue() && !loop_stop_flag().load(Ordering::SeqCst) {
+            // Periodic idle reevaluation when in Wait phase (§9-10)
+            if matches!(self.phase, CyclePhase::Wait) {
+                self.periodic_idle_reevaluation();
+            }
+
+            // If still in Wait phase, deliberate inactivity period (§10):
+            // reevaluate periodically rather than busy-looping full cycles.
+            if matches!(self.phase, CyclePhase::Wait) {
+                let duration = self.reevaluation_interval_secs.load(Ordering::SeqCst);
+                let mut elapsed_secs: u64 = 0;
+                while elapsed_secs < duration {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    elapsed_secs = elapsed_secs.saturating_add(1);
+                    if loop_stop_flag().load(Ordering::SeqCst) {
+                        break;
+                    }
+                }
+                continue;
+            }
+
             match self.run_cycle() {
                 Ok(()) => {
                     tracing::debug!("Continuous sync: completed one cognitive cycle");
+                    // Inter-cycle gap for deliberate pacing (§20).
+                    std::thread::sleep(std::time::Duration::from_secs(1));
                 }
                 Err(e) => {
                     tracing::warn!("Continuous sync: cycle failed: {e}");
@@ -427,8 +655,6 @@ impl LoopRunner {
             .research_manager
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        // Clone the Arc to get an owned reference, avoiding borrow conflicts.
-        let repo = manager.memory_repository_clone();
-        manager.dispatch_next(repo.as_deref())
+        manager.dispatch_next()
     }
 }

@@ -26,11 +26,12 @@ pub async fn execute_cooboploop_set_modification_boundary(
 ) -> ToolOutput {
     use crate::scheduler::cooboploop::self_improvement::ModificationBoundary;
     let boundary = match input.boundary.as_str() {
+        "Read" => ModificationBoundary::Read,
         "Apply" => ModificationBoundary::Apply,
         "Propose" => ModificationBoundary::Propose,
         invalid_boundary => {
             return ToolOutput::error(format!(
-                "Invalid modification boundary '{invalid_boundary}'; expected Propose or Apply"
+                "Invalid modification boundary '{invalid_boundary}'; expected Read, Propose, or Apply"
             ));
         }
     };
@@ -106,16 +107,39 @@ pub async fn execute_cooboploop_run_opportunity_intake(
     let adapter_name = adapter.name().to_string();
     let opportunities = adapter.fetch();
     if opportunities.is_empty() {
-        return ToolOutput::error("The opportunity source produced no records");
+        // A source that yields zero records is a legitimate intake outcome:
+        // the pipeline ran and no opportunities matched. Per CoObOpLoop.md §17
+        // the intake completes; report success with an empty result set.
+        return ToolOutput::success(serde_json::json!({
+            "message": format!(
+                "Opportunity intake completed: '{}' produced no records",
+                adapter_name
+            ),
+            "status": "ok",
+            "source_url": input.source_url,
+            "source_type": source_type,
+            "adapter": adapter_name,
+            "results": Vec::<serde_json::Value>::new(),
+            "new_goals_enqueued": 0,
+        }));
     }
     let registry = match capability_registry.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
     let intake = OpportunityIntake::new();
+    // Fix 18i: snapshot current objectives once so intake can derive
+    // dependencies and compatibility against real queue state (§3.2).
+    let current_goals: Vec<crate::scheduler::cooboploop::queue::AgentGoal> = {
+        let q = match queue.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        q.iter().cloned().collect()
+    };
     let mut results = Vec::new();
     for opportunity in opportunities {
-        results.push(intake.process(&opportunity, &registry));
+        results.push(intake.process(&opportunity, &registry, &current_goals));
     }
     drop(registry);
     let deferred_results: Vec<crate::scheduler::cooboploop::opportunity::IntakeResult> = results
@@ -146,6 +170,7 @@ pub async fn execute_cooboploop_run_opportunity_intake(
             if let Some(goal) =
                 crate::scheduler::cooboploop::opportunity::OpportunityIntake::intake_result_to_goal(
                     &result,
+                    &current_goals,
                 )
             {
                 let mut q = match queue.lock() {

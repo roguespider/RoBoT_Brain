@@ -58,20 +58,27 @@ impl GoalStatus {
         matches!(
             (self, next),
             (GoalStatus::Discovered, GoalStatus::Evaluating)
+                | (GoalStatus::Discovered, GoalStatus::Cancelled)
                 | (GoalStatus::Evaluating, GoalStatus::Discovered)
                 | (GoalStatus::Evaluating, GoalStatus::Accepted)
                 | (GoalStatus::Evaluating, GoalStatus::Rejected)
+                | (GoalStatus::Evaluating, GoalStatus::Cancelled)
                 | (GoalStatus::Evaluating, GoalStatus::Deferred)
                 | (GoalStatus::Accepted, GoalStatus::Queued)
                 | (GoalStatus::Accepted, GoalStatus::Deferred)
                 | (GoalStatus::Accepted, GoalStatus::Cancelled)
                 | (GoalStatus::Queued, GoalStatus::Blocked)
                 | (GoalStatus::Queued, GoalStatus::Deferred)
+                | (GoalStatus::Queued, GoalStatus::Cancelled)
                 | (GoalStatus::Queued, GoalStatus::Active)
                 | (GoalStatus::Blocked, GoalStatus::Discovered)
                 | (GoalStatus::Blocked, GoalStatus::Queued)
                 | (GoalStatus::Blocked, GoalStatus::Deferred)
+                | (GoalStatus::Blocked, GoalStatus::Cancelled)
                 | (GoalStatus::Deferred, GoalStatus::Discovered)
+                | (GoalStatus::Deferred, GoalStatus::Accepted)
+                | (GoalStatus::Deferred, GoalStatus::Cancelled)
+                | (GoalStatus::Active, GoalStatus::Cancelled)
                 | (GoalStatus::Active, GoalStatus::Verifying)
                 | (GoalStatus::Active, GoalStatus::Failed)
                 | (GoalStatus::Verifying, GoalStatus::Completed)
@@ -82,6 +89,19 @@ impl GoalStatus {
                 | (GoalStatus::Rejected, GoalStatus::Discovered)
                 | (GoalStatus::Rejected, GoalStatus::Archived)
                 | (GoalStatus::Archived, GoalStatus::Discovered)
+        )
+    }
+
+    /// Returns true if this status is a finished state (no further
+    /// evaluation happens from it in the normal cycle).
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            GoalStatus::Completed
+                | GoalStatus::Failed
+                | GoalStatus::Cancelled
+                | GoalStatus::Rejected
+                | GoalStatus::Archived
         )
     }
 }
@@ -197,6 +217,10 @@ impl Default for ObjectiveQueue {
 }
 
 impl ObjectiveQueue {
+    /// Hard cap on persisted goals so the objectives table cannot grow
+    /// without bound across sessions.
+    const MAX_PERSISTED_OBJECTIVES: usize = 5000;
+
     /// Create a new persistent queue backed by SQLite (§4 — survives cycles).
     /// Falls back to in-memory only if the database cannot be opened.
     pub fn new() -> Self {
@@ -230,6 +254,30 @@ impl ObjectiveQueue {
 
     /// Enqueue a goal — inserts into both in-memory map and SQLite.
     pub fn enqueue(&mut self, goal: &AgentGoal) -> Result<(), String> {
+        // Dedup: skip re-enqueueing a title that already has a goal in a
+        // non-terminal state (generators run every cycle).
+        if self
+            .goals
+            .values()
+            .any(|existing| existing.title == goal.title && !existing.status.is_terminal())
+        {
+            tracing::debug!(
+                "Enqueue skipped: duplicate active goal '{}' (id {})",
+                goal.title,
+                goal.id
+            );
+            return Ok(());
+        }
+        // Bounded persistence: drop new goals with a warning once the cap
+        // is reached instead of growing the table further.
+        if self.goals.len() >= Self::MAX_PERSISTED_OBJECTIVES {
+            tracing::warn!(
+                "Objective queue at cap ({} goals); dropping new goal '{}'",
+                self.goals.len(),
+                goal.title
+            );
+            return Ok(());
+        }
         // Serialize goal fields for SQLite
         let required_caps = serde_json::to_string(&goal.required_capabilities)
             .map_err(|e| format!("serialize required_capabilities: {e}"))?;
@@ -246,17 +294,31 @@ impl ObjectiveQueue {
 
         // Insert into SQLite
         if let Some(ref conn) = self.db {
-            // Ensure schema has the new columns (§4 — estimated_cost, resource_requirements)
-            if let Err(e) = conn.execute(
-                "ALTER TABLE objectives ADD COLUMN IF NOT EXISTS estimated_cost TEXT",
-                [],
-            ) {
+            // SQLite lacks ADD COLUMN IF NOT EXISTS, so probe the schema and
+            // migrate older databases that predate the two columns.
+            let existing_columns: Vec<String> = {
+                let mut present = Vec::new();
+                if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(objectives)")
+                    && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1))
+                {
+                    for name in rows.filter_map(Result::ok) {
+                        present.push(name);
+                    }
+                }
+                present
+            };
+            if !existing_columns.contains(&"estimated_cost".to_string())
+                && let Err(e) =
+                    conn.execute("ALTER TABLE objectives ADD COLUMN estimated_cost TEXT", [])
+            {
                 tracing::debug!("alter estimated_cost column: {e}");
             }
-            if let Err(e) = conn.execute(
-                "ALTER TABLE objectives ADD COLUMN IF NOT EXISTS resource_requirements TEXT",
-                [],
-            ) {
+            if !existing_columns.contains(&"resource_requirements".to_string())
+                && let Err(e) = conn.execute(
+                    "ALTER TABLE objectives ADD COLUMN resource_requirements TEXT",
+                    [],
+                )
+            {
                 tracing::debug!("alter resource_requirements column: {e}");
             }
 
@@ -447,6 +509,43 @@ impl ObjectiveQueue {
             }
         }
         count
+    }
+
+    /// Delete terminal-status goals from both SQLite and the in-memory map.
+    /// Called each cycle after reload so the persistent queue stays bounded:
+    /// generators re-enqueue new goals every cycle and terminal rows would
+    /// otherwise accumulate without limit.
+    pub fn purge_terminal(&mut self) -> Result<usize, String> {
+        let mut removed = 0usize;
+        self.goals.retain(|id, goal| {
+            let terminal = matches!(
+                goal.status,
+                GoalStatus::Completed
+                    | GoalStatus::Failed
+                    | GoalStatus::Cancelled
+                    | GoalStatus::Rejected
+                    | GoalStatus::Archived
+            );
+            if terminal {
+                tracing::debug!("Purging terminal objective {id}");
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        });
+        if removed > 0 {
+            if let Some(ref conn) = self.db {
+                conn.execute(
+                    "DELETE FROM objectives WHERE status IN \
+                     ('Completed', 'Failed', 'Cancelled', 'Rejected', 'Archived')",
+                    [],
+                )
+                .map_err(|e| format!("DELETE terminal objectives: {e}"))?;
+            }
+            tracing::info!("Purged {} terminal objectives from queue", removed);
+        }
+        Ok(removed)
     }
 
     /// Iterate over all goals.

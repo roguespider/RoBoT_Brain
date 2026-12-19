@@ -48,20 +48,24 @@ impl std::fmt::Debug for CognitiveCycleStage {
 }
 
 impl LoopStage {
+    /// Map a concrete loop stage onto its architecture-level cognitive stage
+    /// (CoObOpLoop.md §7 OBSERVE-EVALUATE-... pipeline). Fix 18d: the previous
+    /// mapping was shifted by one stage from CollectObjectives onward (e.g. Plan
+    /// reported as Execute); each stage now maps to its semantic counterpart.
     pub fn cognitive_cycle_stage(&self) -> CognitiveCycleStage {
         match self {
             LoopStage::ObserveState => CognitiveCycleStage::Observe,
-            LoopStage::CollectObjectives => CognitiveCycleStage::Evaluate,
-            LoopStage::EvaluateQueue => CognitiveCycleStage::Prioritize,
-            LoopStage::SelectObjective => CognitiveCycleStage::Plan,
-            LoopStage::Plan => CognitiveCycleStage::Execute,
-            LoopStage::Execute => CognitiveCycleStage::Verify,
-            LoopStage::Verify => CognitiveCycleStage::Learn,
-            LoopStage::RecordExperience => CognitiveCycleStage::Reflect,
-            LoopStage::UpdateKnowledge => CognitiveCycleStage::FindNextObjective,
-            LoopStage::Reflect => CognitiveCycleStage::Observe,
+            LoopStage::CollectObjectives => CognitiveCycleStage::FindNextObjective,
+            LoopStage::EvaluateQueue => CognitiveCycleStage::Evaluate,
+            LoopStage::SelectObjective => CognitiveCycleStage::Prioritize,
+            LoopStage::Plan => CognitiveCycleStage::Plan,
+            LoopStage::Execute => CognitiveCycleStage::Execute,
+            LoopStage::Verify => CognitiveCycleStage::Verify,
+            LoopStage::RecordExperience => CognitiveCycleStage::Learn,
+            LoopStage::UpdateKnowledge => CognitiveCycleStage::Learn,
+            LoopStage::Reflect => CognitiveCycleStage::Reflect,
             LoopStage::EvaluateCurrentState => CognitiveCycleStage::Evaluate,
-            LoopStage::GenerateNewObjectives => CognitiveCycleStage::Prioritize,
+            LoopStage::GenerateNewObjectives => CognitiveCycleStage::FindNextObjective,
         }
     }
 }

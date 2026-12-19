@@ -12,6 +12,7 @@ Tests robot_brain in every possible way:
 This is the master gate test — must pass for release.
 """
 
+import asyncio
 import sys
 from pathlib import Path
 
@@ -1645,6 +1646,65 @@ class TestCoObOpLoopMCP:
         )
         assert assert_success(result), (
             f"get_pending_external_opportunities failed: {result}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_cooboploop_goal_lifecycle_end_to_end(self, client):
+        """Full goal lifecycle per CoObOpLoop.md sections 4 and 21:
+        enqueue -> select -> activate -> verify -> terminal status, then
+        purged and never re-selected."""
+        g = await client.call_tool(
+            "cooboploop_enqueue_goal",
+            {
+                "title": "lifecycle probe goal",
+                "description": "end-to-end lifecycle verification",
+                "expected_value": 1.0,
+                "risk": 0.0,
+                "learning_value": 1.0,
+                "required_capabilities": [],
+            },
+        )
+        assert assert_success(g), f"enqueue_goal failed: {g}"
+        gid = g["goal_id"]
+
+        # Drive cycles until the goal leaves non-terminal states. Poll
+        # instead of assuming one cycle: the in-mutex runner may briefly be
+        # a placeholder until the background runner is restored, and other
+        # queued goals may win a cycle.
+        status = None
+        attempt = 0
+        while attempt < 30:
+            attempt += 1
+            result = await client.call_tool("cooboploop_run_single_cycle", {})
+            assert assert_success(result), f"run_single_cycle failed: {result}"
+            got = await client.call_tool("cooboploop_get_goal", {"goal_id": gid})
+            assert assert_success(got), f"get_goal failed: {got}"
+            if not got.get("found"):
+                # Already processed to a terminal state and purged.
+                status = "Purged"
+                break
+            status = got["goal"]["status"]
+            if status in ("Completed", "Failed"):
+                break
+            await asyncio.sleep(0.5)
+
+        assert status in ("Completed", "Failed", "Purged"), (
+            f"goal {gid} did not reach a terminal state after {attempt} cycles: "
+            f"{status}"
+        )
+        # A further cycle must not re-select it: terminal goals are purged
+        # at cycle start and the selector skips terminal/in-flight states.
+        result = await client.call_tool("cooboploop_run_single_cycle", {})
+        assert assert_success(result), f"run_single_cycle failed: {result}"
+        got = await client.call_tool("cooboploop_get_goal", {"goal_id": gid})
+        assert assert_success(got), f"get_goal failed: {got}"
+        assert not got.get("found"), f"goal {gid} survived its terminal state: {got}"
+
+        # Cognitive completion counter is observable in loop status (§21).
+        status_result = await client.call_tool("cooboploop_get_loop_status", {})
+        assert assert_success(status_result), f"get_loop_status failed: {status_result}"
+        assert status_result.get("cognitive_completions", 0) >= 1, (
+            f"cognitive_completions not incremented: {status_result}"
         )
 
 

@@ -21,6 +21,13 @@ pub fn run(conn: &Connection) -> Result<()> {
             other TEXT
         );
 
+        -- §19 / Fix 13: durable loop state (mission survives restarts)
+        CREATE TABLE IF NOT EXISTS loop_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT DEFAULT (datetime('now'))
+        );
+
         CREATE TABLE IF NOT EXISTS strategic_objectives (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,

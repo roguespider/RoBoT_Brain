@@ -10,11 +10,11 @@ pub async fn execute_cooboploop_get_hardware_profile(
     hardware_discovery: &Arc<Mutex<crate::scheduler::cooboploop::hardware::HardwareDiscovery>>,
     hardware_registry: &Arc<Mutex<crate::scheduler::cooboploop::hardware::HardwareRegistry>>,
 ) -> ToolOutput {
-    let registry = match hardware_registry.lock() {
+    let mut registry = match hardware_registry.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let stored_profile = registry.latest().ok().flatten();
+    let stored_profile = registry.latest();
     let mut discovery = match hardware_discovery.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -44,11 +44,11 @@ pub async fn execute_cooboploop_detect_hardware_changes(
     hardware_discovery: &Arc<Mutex<crate::scheduler::cooboploop::hardware::HardwareDiscovery>>,
     hardware_registry: &Arc<Mutex<crate::scheduler::cooboploop::hardware::HardwareRegistry>>,
 ) -> ToolOutput {
-    let registry = match hardware_registry.lock() {
+    let mut registry = match hardware_registry.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let previous = registry.latest().ok().flatten();
+    let previous = registry.latest();
     let mut discovery = match hardware_discovery.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -57,19 +57,11 @@ pub async fn execute_cooboploop_detect_hardware_changes(
         discovery.set_profile(previous_profile);
         discovery.update_snapshots();
     }
-    let current = match discovery.detect() {
-        Some(profile) => profile,
-        None => {
-            return ToolOutput::success(serde_json::json!({
-                "message": "No hardware profile available",
-                "status": "ok",
-                "changes": Vec::<serde_json::Value>::new(),
-                "change_count": 0,
-                "current_profile": serde_json::Value::Null,
-            }));
-        }
-    };
+    let current = discovery.detect().unwrap_or_default();
+    // Call detect_hardware_changes ONCE before updating the registry (Fix 10).
+    // Calling it twice diffs the just-updated profile against itself, losing real changes.
     let changes = discovery.detect_hardware_changes();
+    tracing::debug!(changes = ?changes, "Hardware changes detected");
     if let Err(error) = registry.update(&current) {
         tracing::warn!("Failed to update hardware registry: {}", error);
     }

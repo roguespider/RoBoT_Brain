@@ -39,6 +39,12 @@ pub const COOBOPLOOP_GET_OBJECTIVE_HIERARCHY: &str = "cooboploop_get_objective_h
 pub const COOBOPLOOP_SET_MISSION: &str = "cooboploop_set_mission";
 pub const COOBOPLOOP_GET_AUTONOMY_LEVELS: &str = "cooboploop_get_autonomy_levels";
 pub const COOBOPLOOP_PROMOTE_AUTONOMY: &str = "cooboploop_promote_autonomy";
+pub const COOBOPLOOP_APPROVE_ACTION: &str = "cooboploop_approve_action";
+pub const COOBOPLOOP_REJECT_PROPOSAL: &str = "cooboploop_reject_proposal";
+pub const COOBOPLOOP_REVIEW_OPPORTUNITY: &str = "cooboploop_review_opportunity";
+pub const COOBOPLOOP_MODIFY_PRIORITY: &str = "cooboploop_modify_priority";
+pub const COOBOPLOOP_INTERRUPT_EXECUTION: &str = "cooboploop_interrupt_execution";
+pub const COOBOPLOOP_SET_STRATEGIC_STATUS: &str = "cooboploop_set_strategic_status";
 
 pub fn all() -> Vec<crate::api::mcp::McpTool> {
     macro_rules! desc {
@@ -510,17 +516,99 @@ pub fn all() -> Vec<crate::api::mcp::McpTool> {
             }),
         },
         crate::api::mcp::McpTool {
-            name: COOBOPLOOP_RUN_POST_TASK_EVALUATION.to_string(),
-            description: desc!("Run post-task evaluation for a goal"),
+            name: COOBOPLOOP_APPROVE_ACTION.to_string(),
+            description: desc!("Approve a previously proposed action (Deferred->Accepted)"),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action_id": {
+                        "type": "string",
+                        "description": "ID of the action to approve"
+                    }
+                },
+                "required": ["action_id"]
+            }),
+        },
+        crate::api::mcp::McpTool {
+            name: COOBOPLOOP_REJECT_PROPOSAL.to_string(),
+            description: desc!("Reject a proposal (->Cancelled)"),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "proposal_id": {
+                        "type": "string",
+                        "description": "ID of the proposal to reject"
+                    }
+                },
+                "required": ["proposal_id"]
+            }),
+        },
+        crate::api::mcp::McpTool {
+            name: COOBOPLOOP_REVIEW_OPPORTUNITY.to_string(),
+            description: desc!("Review a pending external opportunity (approve or reject)"),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "opportunity_id": {
+                        "type": "string",
+                        "description": "ID of the opportunity to review"
+                    },
+                    "approve": {
+                        "type": "boolean",
+                        "description": "Whether to approve (true) or reject (false)"
+                    }
+                },
+                "required": ["opportunity_id", "approve"]
+            }),
+        },
+        crate::api::mcp::McpTool {
+            name: COOBOPLOOP_MODIFY_PRIORITY.to_string(),
+            description: desc!("Modify the priority of a specific goal in the queue"),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "goal_id": {
                         "type": "string",
-                        "description": "ID of the goal to evaluate"
+                        "description": "ID of the goal whose priority to modify"
+                    },
+                    "new_priority": {
+                        "type": "number",
+                        "description": "New priority value (0.0-1.0)"
                     }
                 },
-                "required": ["goal_id"]
+                "required": ["goal_id", "new_priority"]
+            }),
+        },
+        crate::api::mcp::McpTool {
+            name: COOBOPLOOP_INTERRUPT_EXECUTION.to_string(),
+            description: desc!("Request interruption of the current execution"),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "reason": {
+                        "type": "string",
+                        "description": "Reason for interruption"
+                    }
+                },
+                "required": ["reason"]
+            }),
+        },
+        crate::api::mcp::McpTool {
+            name: COOBOPLOOP_SET_STRATEGIC_STATUS.to_string(),
+            description: desc!("Set the status of a strategic objective (pause/resume/etc.)"),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "objective_id": {
+                        "type": "string",
+                        "description": "ID of the strategic objective"
+                    },
+                    "status": {
+                        "type": "string",
+                        "description": "New status for the objective"
+                    }
+                },
+                "required": ["objective_id", "status"]
             }),
         },
     ]

@@ -47,11 +47,33 @@ pub fn evaluate_current_state(runner: &mut LoopRunner) {
         Vec::new()
     };
 
-    // Evaluate whether there's useful work or we should wait.
-    let queue_depth = runner.objective_queue.len();
-    let has_work = !work_categories.is_empty() || queue_depth > 0 || !capability_gaps.is_empty();
+    // Populate idle_state inputs from live state (§9-10 / T-COO-08).
+    // This ensures should_wait() reflects the actual system state, not stale defaults.
+    let queue_depth = runner.queue_guard().len();
+    runner.idle_state.queue_empty = queue_depth == 0;
+    runner.idle_state.problems_count = u32::try_from(work_categories.len()).unwrap_or(u32::MAX);
+    runner.idle_state.knowledge_gaps_count =
+        u32::try_from(capability_gaps.len()).unwrap_or(u32::MAX);
+    runner.idle_state.relevant_capability_gaps = !capability_gaps.is_empty();
+    // External opportunities: check if any strategic objectives are pending.
+    runner.idle_state.external_opportunities_available = !strategic_objectives.is_empty();
 
-    if has_work {
+    // Use the documented 6-input conjunction (should_wait) as the decision point.
+    if runner.idle_state.should_wait() {
+        runner.idle_state.phase = IdlePhase::Waiting;
+        tracing::debug!(
+            "evaluate_current_state: deliberate inactivity - all 6 conditions met \
+             (queue_empty={}, problems={}, gaps={}, maintenance_current={}, \
+             research_pending={}, capability_gaps={}, opportunities={})",
+            runner.idle_state.queue_empty,
+            runner.idle_state.problems_count,
+            runner.idle_state.knowledge_gaps_count,
+            runner.idle_state.maintenance_current,
+            runner.idle_state.high_value_research_pending,
+            runner.idle_state.relevant_capability_gaps,
+            runner.idle_state.external_opportunities_available
+        );
+    } else {
         runner.idle_state.phase = IdlePhase::Active;
         tracing::debug!(
             "evaluate_current_state: useful work available (categories={:?}, queue={}, gaps={:?})",
@@ -59,8 +81,5 @@ pub fn evaluate_current_state(runner: &mut LoopRunner) {
             queue_depth,
             capability_gaps
         );
-    } else {
-        runner.idle_state.enter_wait();
-        tracing::debug!("evaluate_current_state: entering wait phase (no useful work)");
     }
 }

@@ -11,6 +11,7 @@
 //! - `experience`: Experience recording and knowledge updates
 //! - `reflection`: Post-cycle reflection
 //! - `state_evaluation`: Current state evaluation
+//! - `strategy_tracker`: Strategy classification/tracking (CoObOpLoop.md §15)
 
 pub mod cognitive_cycle;
 pub mod config;
@@ -23,8 +24,10 @@ pub mod planning;
 pub mod reflection;
 pub mod state_evaluation;
 pub mod strategic;
+pub mod strategy_tracker;
 pub mod verification;
 
 /// Re-export public types and APIs from loop_runner module
 pub use enums::*;
 pub use loop_runner::*;
+pub use strategy_tracker::{StrategyCategory, StrategyEntry, StrategyTracker};

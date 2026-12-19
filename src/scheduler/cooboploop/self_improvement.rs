@@ -176,9 +176,10 @@ impl SelfImprovementPipeline {
         self.stage_history.push(stage);
     }
 
-    /// Run self-improvement stages (§T9.3-T9.15 / §14 / T-COO-46).
-    /// Partial: runs IdentifyLimitation, CreateObjective, and Research stages;
-    /// Sandbox, Test, Verify, Approve, Deploy, Measure, and Record stages are unimplemented.
+    /// Run all twelve self-improvement stages (§T9.3-T9.15 / §14 / T-COO-46):
+    /// IdentifyLimitation, CreateObjective, Research, GenerateProposal,
+    /// EstimateBenefitRisk, Plan, SandboxTest, Verify, Approve, Deploy,
+    /// MeasureResult, and RecordExperience.
     pub fn run(&mut self) -> Result<SelfImprovementProposal, String> {
         self.stage_history.clear();
         self.enter_stage(ImprovementStage::IdentifyLimitation);
@@ -212,6 +213,7 @@ impl SelfImprovementPipeline {
 
         self.enter_stage(ImprovementStage::Research);
         self.last_research = Some(super::research::ResearchObjective {
+            id: 0,
             topic: format!("Root cause and mitigations for {limitation}"),
             trigger: super::research::ResearchTrigger::PreviousFailure,
             persistence_target: super::research::PersistenceTarget::Both,

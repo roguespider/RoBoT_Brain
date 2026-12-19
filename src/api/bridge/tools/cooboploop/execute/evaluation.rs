@@ -9,9 +9,14 @@ use crate::scheduler::cooboploop::queue::{AgentGoal, ObjectiveQueue};
 /// Execute cooboploop_run_source_discovery
 pub async fn execute_cooboploop_run_source_discovery(
     input: CooboploopRunSourceDiscoveryInput,
+    objective_source_registry: &std::sync::Arc<
+        std::sync::Mutex<crate::scheduler::cooboploop::sources::ObjectiveSourceRegistry>,
+    >,
 ) -> ToolOutput {
-    use crate::scheduler::cooboploop::sources::ObjectiveSourceRegistry;
-    let registry = ObjectiveSourceRegistry::init();
+    let registry = match objective_source_registry.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
     let discovered = registry.discover_all();
     let filtered: Vec<AgentGoal> = if let Some(ref filter) = input.source_type {
         discovered
@@ -119,7 +124,9 @@ pub async fn execute_cooboploop_set_priority_policy(
     let policy_name = input.policy.to_lowercase();
     let new_policy: Box<dyn crate::scheduler::cooboploop::evaluation::PriorityPolicyTrait> =
         match policy_name.as_str() {
-            "conservative" => Box::new(crate::scheduler::cooboploop::evaluation::ConservativePriorityPolicy),
+            "conservative" => {
+                Box::new(crate::scheduler::cooboploop::evaluation::ConservativePriorityPolicy)
+            }
             "strategic" => Box::new(crate::scheduler::cooboploop::evaluation::StrategicPolicy),
             "exploration" => Box::new(crate::scheduler::cooboploop::evaluation::ExplorationPolicy),
             _ => Box::new(crate::scheduler::cooboploop::evaluation::DefaultPriorityPolicy),
