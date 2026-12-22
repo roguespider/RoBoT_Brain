@@ -23,6 +23,7 @@ impl ToolHandler for CooboploopToolsHandler {
             "cooboploop_list_goals".to_string(),
             "cooboploop_get_goal".to_string(),
             "cooboploop_update_goal_status".to_string(),
+            "cooboploop_delete_objective".to_string(),
             "cooboploop_run_source_discovery".to_string(),
             "cooboploop_evaluate_goal".to_string(),
             "cooboploop_reprioritize_queue".to_string(),
@@ -114,6 +115,12 @@ impl ToolHandler for CooboploopToolsHandler {
                     serde_json::from_value(args)
                         .map_err(|e| HandlerError::InvalidParams(e.to_string()))?;
                 Ok(cooboploop_mod::execute_cooboploop_update_goal_status(input, &self.queue).await)
+            }
+            "cooboploop_delete_objective" => {
+                let input: cooboploop_mod::CooboploopDeleteObjectiveInput =
+                    serde_json::from_value(args)
+                        .map_err(|e| HandlerError::InvalidParams(e.to_string()))?;
+                Ok(cooboploop_mod::execute_cooboploop_delete_objective(input, &self.queue).await)
             }
             "cooboploop_run_source_discovery" => {
                 let input: cooboploop_mod::CooboploopRunSourceDiscoveryInput =
@@ -410,6 +417,7 @@ impl ToolHandler for CooboploopToolsHandler {
                     input,
                     &self.capability_registry,
                     &self.pending_opportunities,
+                    &self.opportunity_store,
                     &self.queue,
                 )
                 .await)
@@ -555,24 +563,113 @@ impl ToolHandler for CooboploopToolsHandler {
                 Ok(cooboploop_mod::execute_reject_proposal(proposal_id, &self.queue).await)
             }
             "cooboploop_review_opportunity" => {
+                use crate::scheduler::cooboploop::opportunity::{
+                    IntakeDecision, OpportunityIntake,
+                };
                 let input: serde_json::Value = serde_json::from_value(args)
                     .map_err(|e| HandlerError::InvalidParams(e.to_string()))?;
                 let opportunity_id = input
                     .get("opportunity_id")
                     .and_then(|v| v.as_str())
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                    .to_string();
                 let approve = input
                     .get("approve")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                // Review opportunity: approve enqueues, reject drops.
-                let result = if approve {
-                    format!("opportunity_approved: {opportunity_id}")
-                } else {
-                    format!("opportunity_rejected: {opportunity_id}")
+                // Review opportunity (Fix 17c): approve enqueues the derived
+                // goal, reject drops it; both paths record the decision in
+                // opportunity_intake_results so the state is durable.
+                let removed = {
+                    let mut pending = match self.pending_opportunities.lock() {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    pending
+                        .iter()
+                        .position(|result| result.opportunity_id == opportunity_id)
+                        .map(|index| pending.remove(index))
+                };
+                let message = match removed {
+                    Some(result) => {
+                        let decision_label = match result.decision {
+                            IntakeDecision::Accept => "accepted",
+                            IntakeDecision::Defer => "deferred",
+                            IntakeDecision::Reject => "rejected",
+                        };
+                        let persisted_decision = if approve { decision_label } else { "rejected" };
+                        let mut message = if approve {
+                            // Convert the approved intake result into a queue
+                            // goal against a snapshot of the current queue
+                            // (same pattern as the intake wiring in autonomy.rs).
+                            let current_goals: Vec<crate::scheduler::cooboploop::queue::AgentGoal> = {
+                                let queue_guard = match self.queue.lock() {
+                                    Ok(guard) => guard,
+                                    Err(poisoned) => poisoned.into_inner(),
+                                };
+                                queue_guard.iter().cloned().collect()
+                            };
+                            match OpportunityIntake::intake_result_to_goal(&result, &current_goals)
+                            {
+                                Some(goal) => {
+                                    let mut queue_guard = match self.queue.lock() {
+                                        Ok(guard) => guard,
+                                        Err(poisoned) => poisoned.into_inner(),
+                                    };
+                                    match queue_guard.enqueue(&goal) {
+                                        Ok(()) => format!(
+                                            "opportunity_approved: {opportunity_id} enqueued (decision {decision_label})"
+                                        ),
+                                        Err(error) => format!(
+                                            "opportunity_approval_failed: {opportunity_id}: {error}"
+                                        ),
+                                    }
+                                }
+                                None => format!(
+                                    "opportunity_approval_failed: {opportunity_id}: intake decision produced no goal"
+                                ),
+                            }
+                        } else {
+                            format!("opportunity_rejected: {opportunity_id} recorded as rejected")
+                        };
+                        // Persist the review decision; surface failures honestly.
+                        if let Err(error) = {
+                            let store = match self.opportunity_store.lock() {
+                                Ok(guard) => guard,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                            store.mark_reviewed(&opportunity_id, persisted_decision)
+                        } {
+                            message = format!("{message}; persistence failed: {error}");
+                        }
+                        message
+                    }
+                    None => {
+                        // Not pending in memory: check the persisted table so a
+                        // repeat review is reported idempotently instead of
+                        // silently changing state.
+                        let lookup = {
+                            let store = match self.opportunity_store.lock() {
+                                Ok(guard) => guard,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                            store.has_record(&opportunity_id)
+                        };
+                        match lookup {
+                            Ok(true) => format!(
+                                "opportunity_already_reviewed: {opportunity_id} has a recorded decision; no state change"
+                            ),
+                            Ok(false) => format!(
+                                "opportunity_not_found: opportunity {opportunity_id} is not pending review"
+                            ),
+                            Err(error) => {
+                                format!("opportunity_review_failed: {opportunity_id}: {error}")
+                            }
+                        }
+                    }
                 };
                 Ok(ToolOutput::success(serde_json::json!({
-                    "message": result,
+                    "message": message,
                     "opportunity_id": opportunity_id,
                     "approved": approve,
                 })))

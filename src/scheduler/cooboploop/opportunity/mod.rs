@@ -4,6 +4,7 @@
 mod adapter;
 mod http;
 mod intake;
+mod persistence;
 mod types;
 
 // Re-export public types for external consumers.
@@ -13,6 +14,7 @@ pub use http::{
     github_token_active, retry_with_backoff,
 };
 pub use intake::OpportunityIntake;
+pub use persistence::OpportunityResultStore;
 pub use types::{
     ExternalSource, IntakeDecision, IntakeResult, Opportunity, ResourceAssessment, RiskAssessment,
     ValueAssessment,

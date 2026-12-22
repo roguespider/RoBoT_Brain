@@ -5,6 +5,7 @@ pub const COOBOPLOOP_ENQUEUE_GOAL: &str = "cooboploop_enqueue_goal";
 pub const COOBOPLOOP_LIST_GOALS: &str = "cooboploop_list_goals";
 pub const COOBOPLOOP_GET_GOAL: &str = "cooboploop_get_goal";
 pub const COOBOPLOOP_UPDATE_GOAL_STATUS: &str = "cooboploop_update_goal_status";
+pub const COOBOPLOOP_DELETE_OBJECTIVE: &str = "cooboploop_delete_objective";
 pub const COOBOPLOOP_RUN_SOURCE_DISCOVERY: &str = "cooboploop_run_source_discovery";
 pub const COOBOPLOOP_EVALUATE_GOAL: &str = "cooboploop_evaluate_goal";
 pub const COOBOPLOOP_REPRIORITIZE_QUEUE: &str = "cooboploop_reprioritize_queue";
@@ -153,6 +154,20 @@ pub fn all() -> Vec<crate::api::mcp::McpTool> {
                     }
                 },
                 "required": ["goal_id", "new_status"]
+            }),
+        },
+        crate::api::mcp::McpTool {
+            name: COOBOPLOOP_DELETE_OBJECTIVE.to_string(),
+            description: desc!("Hard-delete an objective from the queue"),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "goal_id": {
+                        "type": "string",
+                        "description": "ID of the goal to delete"
+                    }
+                },
+                "required": ["goal_id"]
             }),
         },
         crate::api::mcp::McpTool {

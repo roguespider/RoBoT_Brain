@@ -182,14 +182,16 @@ impl IdleState {
     /// Periodic idle reevaluation (§9-10 / CoObOpLoop.md).
     /// When in Wait phase, periodically evaluates for useful work
     /// based on reevaluation_interval_secs.
-    /// Returns (work_categories, should_wait) per architecture.
+    /// Returns (work_categories, deliberate_inactivity) per architecture;
+    /// the event carries the reason when the system chose deliberate
+    /// inactivity so callers can surface it (e.g. to the event tracer).
     pub fn periodic_reevaluation(
         &mut self,
         strategic_objectives: &[super::strategic::StrategicObjectiveRecord],
-    ) -> (Vec<ActivityCategory>, bool) {
+    ) -> (Vec<ActivityCategory>, Option<DeliberateInactivity>) {
         // Only reevaluate when in Wait or Maintenance phase
         if !matches!(self.phase, IdlePhase::Waiting | IdlePhase::Maintenance) {
-            return (Vec::new(), true);
+            return (Vec::new(), None);
         }
 
         // Increment seconds since activity
@@ -197,7 +199,7 @@ impl IdleState {
 
         // Check if enough time has passed for reevaluation
         if self.seconds_since_activity < self.reevaluation_interval_secs {
-            return (Vec::new(), true);
+            return (Vec::new(), None);
         }
 
         // Reset counter after reevaluation
@@ -207,9 +209,8 @@ impl IdleState {
         let (work, inactivity) = self.evaluate_useful_work(strategic_objectives);
 
         // Record deliberate inactivity if no useful work
-        let work_empty = work.is_empty();
-        if work_empty {
-            if let Some(event) = inactivity {
+        if work.is_empty() {
+            if let Some(ref event) = inactivity {
                 tracing::debug!(
                     "Idle reevaluation: deliberate inactivity — {}",
                     event.reason
@@ -219,7 +220,7 @@ impl IdleState {
             tracing::debug!("Idle reevaluation: useful work found — {:?}", work);
         }
 
-        (work, work_empty)
+        (work, inactivity)
     }
 
     /// Evaluate categories with useful work available (§7.4 / §9).

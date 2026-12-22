@@ -56,6 +56,9 @@ pub async fn execute_cooboploop_run_opportunity_intake(
     pending_opportunities: &Arc<
         Mutex<Vec<crate::scheduler::cooboploop::opportunity::IntakeResult>>,
     >,
+    opportunity_store: &Arc<
+        Mutex<crate::scheduler::cooboploop::opportunity::OpportunityResultStore>,
+    >,
     queue: &Arc<Mutex<crate::scheduler::cooboploop::queue::ObjectiveQueue>>,
 ) -> ToolOutput {
     use crate::scheduler::cooboploop::opportunity::{OpportunityAdapter, OpportunityIntake};
@@ -142,6 +145,32 @@ pub async fn execute_cooboploop_run_opportunity_intake(
         results.push(intake.process(&opportunity, &registry, &current_goals));
     }
     drop(registry);
+    // Fix 17c: persist every intake result to opportunity_intake_results so
+    // the pending (deferred) backlog survives restarts and reviewed decisions
+    // stay auditable. Deferred results are stored with decision = NULL (the
+    // pending human-review marker); accepted/rejected results are stored with
+    // their final decision string. Persistence failures are surfaced honestly
+    // (same convention as set_mission) and leave in-memory state untouched so
+    // memory and the database stay consistent.
+    let store = match opportunity_store.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let mut persistence_failures: Vec<String> = Vec::new();
+    for result in &results {
+        if let Err(error) = store.record_result(result, source, &source_type) {
+            persistence_failures.push(error);
+        }
+    }
+    drop(store);
+    if !persistence_failures.is_empty() {
+        return ToolOutput::error(format!(
+            "Opportunity intake persistence failed for {} of {} result(s): {}",
+            persistence_failures.len(),
+            results.len(),
+            persistence_failures.join("; ")
+        ));
+    }
     let deferred_results: Vec<crate::scheduler::cooboploop::opportunity::IntakeResult> = results
         .iter()
         .filter(|result| {

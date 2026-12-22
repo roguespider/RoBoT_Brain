@@ -564,14 +564,33 @@ impl LoopRunner {
             Err(_) => Vec::new(),
         };
 
-        // Perform periodic reevaluation
-        let (work, should_wait) = self.idle_state.periodic_reevaluation(&strategic);
+        // The Wait phase freezes the cycle-driven idle_state feeds (run_cycle
+        // never runs while waiting), so refresh the live queue input here to
+        // keep the documented 6-input conjunction honest against the live
+        // queue (doc §10 / §20 WAIT -> OBSERVE). Bound in two statements:
+        // queue_guard(&self) borrows all of self, clashing with a same-statement
+        // mutable borrow of self.idle_state (E0502).
+        let queue_empty = self.queue_guard().goals.is_empty();
+        self.idle_state.queue_empty = queue_empty;
 
-        // If useful work found, transition to active
+        // Perform periodic reevaluation
+        let (work, inactivity) = self.idle_state.periodic_reevaluation(&strategic);
+
+        // If useful work found, transition to active. Both phases must leave
+        // Wait: run_continuous_sync's Wait branch only exits when the runner's
+        // CyclePhase changes, so without self.phase = Observe the loop could
+        // never resume when new goals are enqueued (doc §20: WAIT -> OBSERVE).
         if !work.is_empty() {
             self.idle_state.phase = super::super::idle::IdlePhase::Active;
+            self.phase = CyclePhase::Observe;
             tracing::info!("Periodic idle reevaluation: useful work found — {:?}", work);
-        } else if should_wait {
+        } else if let Some(event) = inactivity {
+            tracing::debug!(
+                "Periodic idle reevaluation: deliberate inactivity — {}",
+                event.reason
+            );
+            self.event_tracer.log(&format!("Idle: {}", event.reason));
+        } else {
             tracing::debug!("Periodic idle reevaluation: still waiting");
         }
     }
@@ -615,16 +634,14 @@ impl LoopRunner {
             }
 
             // If still in Wait phase, deliberate inactivity period (§10):
-            // reevaluate periodically rather than busy-looping full cycles.
+            // one 1-second tick per iteration so idle_state.seconds_since_activity
+            // counts real seconds and periodic reevaluation fires every
+            // reevaluation_interval_secs (bounded resume latency, not
+            // interval-squared).
             if matches!(self.phase, CyclePhase::Wait) {
-                let duration = self.reevaluation_interval_secs.load(Ordering::SeqCst);
-                let mut elapsed_secs: u64 = 0;
-                while elapsed_secs < duration {
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                    elapsed_secs = elapsed_secs.saturating_add(1);
-                    if loop_stop_flag().load(Ordering::SeqCst) {
-                        break;
-                    }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if loop_stop_flag().load(Ordering::SeqCst) {
+                    break;
                 }
                 continue;
             }

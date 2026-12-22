@@ -515,35 +515,71 @@ impl ObjectiveQueue {
     /// Called each cycle after reload so the persistent queue stays bounded:
     /// generators re-enqueue new goals every cycle and terminal rows would
     /// otherwise accumulate without limit.
+    ///
+    /// Dependency-aware retention: `select_objective` resolves a goal's
+    /// dependencies only against goals still present in the queue with status
+    /// Completed, so purging a completed dependency would leave its dependents
+    /// permanently Blocked; referenced terminal goals are therefore retained.
     pub fn purge_terminal(&mut self) -> Result<usize, String> {
+        let referenced: std::collections::HashSet<String> = self
+            .goals
+            .values()
+            .filter(|goal| !goal.status.is_terminal())
+            .flat_map(|goal| goal.dependencies.iter().cloned())
+            .collect();
+
         let mut removed = 0usize;
+        let mut removed_ids: Vec<String> = Vec::new();
+
         self.goals.retain(|id, goal| {
-            let terminal = matches!(
-                goal.status,
-                GoalStatus::Completed
-                    | GoalStatus::Failed
-                    | GoalStatus::Cancelled
-                    | GoalStatus::Rejected
-                    | GoalStatus::Archived
-            );
+            let terminal = goal.status.is_terminal();
             if terminal {
-                tracing::debug!("Purging terminal objective {id}");
-                removed += 1;
-                false
+                if referenced.contains(id) {
+                    tracing::debug!(
+                        "Retaining terminal objective {id}: referenced as a dependency"
+                    );
+                    true
+                } else {
+                    tracing::debug!("Purging terminal objective {id}");
+                    removed_ids.push(id.clone());
+                    removed += 1;
+                    false
+                }
             } else {
                 true
             }
         });
-        if removed > 0 {
-            if let Some(ref conn) = self.db {
+
+        if let Some(ref conn) = self.db {
+            for id in &removed_ids {
                 conn.execute(
-                    "DELETE FROM objectives WHERE status IN \
-                     ('Completed', 'Failed', 'Cancelled', 'Rejected', 'Archived')",
-                    [],
+                    "DELETE FROM objectives WHERE id = ?1",
+                    rusqlite::params![id],
                 )
-                .map_err(|e| format!("DELETE terminal objectives: {e}"))?;
+                .map_err(|e| format!("DELETE terminal objective {id}: {e}"))?;
             }
+        }
+
+        if removed > 0 {
             tracing::info!("Purged {} terminal objectives from queue", removed);
+        }
+
+        Ok(removed)
+    }
+
+    /// Hard-delete a goal by id from both the in-memory map and SQLite.
+    /// Returns true if a goal was removed, false if the id was not present.
+    pub fn remove_goal(&mut self, id: &str) -> Result<bool, String> {
+        let removed = self.goals.remove(id).is_some();
+        if !removed {
+            return Ok(removed);
+        }
+        if let Some(ref conn) = self.db {
+            conn.execute(
+                "DELETE FROM objectives WHERE id = ?1",
+                rusqlite::params![id],
+            )
+            .map_err(|e| format!("DELETE objective {id}: {e}"))?;
         }
         Ok(removed)
     }

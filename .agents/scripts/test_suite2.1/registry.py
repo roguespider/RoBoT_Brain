@@ -191,6 +191,14 @@ FULL_REGISTRY = [
         "expected_behavior": "Update the status of a goal",
     },
     {
+        "id": "loop_delete_objective",
+        "function_name": "cooboploop_delete_objective",
+        "category": "CoObOpLoop",
+        "priority": 2,
+        "requires_workflow": True,
+        "expected_behavior": "Hard-delete an objective from the queue",
+    },
+    {
         "id": "loop_evaluate_goal",
         "function_name": "cooboploop_evaluate_goal",
         "category": "CoObOpLoop",

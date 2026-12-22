@@ -221,8 +221,10 @@ pub async fn execute_cooboploop_step_loop(
     if runner.phase == crate::scheduler::cooboploop::loop_runner_engine::CyclePhase::Wait {
         let resumed = runner.tick_heartbeat();
         if resumed {
-            // Heartbeat fired and phase transitioned to Observe — run the cycle now
-            // instead of requiring a second step_loop() call.
+            // Heartbeat ticked: tick_heartbeat only increments the heartbeat
+            // counter — the phase stays Wait until the continuous loop's
+            // periodic reevaluation finds useful work (WAIT -> OBSERVE, §20).
+            // Run the cycle now instead of requiring a second step_loop() call.
             if let Err(error) = runner.run_cycle() {
                 return ToolOutput::error(error);
             }

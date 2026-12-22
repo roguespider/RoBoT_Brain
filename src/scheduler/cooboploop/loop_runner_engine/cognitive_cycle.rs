@@ -7,7 +7,7 @@
 //! -> generate new objectives.
 
 use super::super::Inspector;
-use super::super::idle::{IdlePhase, IdleState};
+use super::super::idle::IdlePhase;
 use super::super::learning_feedback::apply_learning_feedback;
 use super::super::queue::{AgentGoal, GoalStatus};
 use super::super::sources::ObjectiveSource;
@@ -45,15 +45,20 @@ impl LoopRunner {
         // If no useful work exists and the system is not already active,
         // enter deliberate inactivity instead of running all stages.
         {
-            let mut idle_state =
-                IdleState::new(self.reevaluation_interval_secs.load(Ordering::SeqCst));
-            idle_state.phase = match self.phase {
+            // Fix 4d: refresh the PERSISTENT runner.idle_state (not a fresh
+            // local copy) so the evaluated idle state survives across cycles.
+            self.idle_state
+                .set_interval(self.reevaluation_interval_secs.load(Ordering::SeqCst));
+            self.idle_state.phase = match self.phase {
                 CyclePhase::Wait => IdlePhase::Waiting,
                 _ => IdlePhase::Active,
             };
-            idle_state.seconds_since_activity = self.heartbeat_secs.load(Ordering::SeqCst);
-            idle_state.objectives_processed = self.task_completion_count;
-            idle_state.queue_empty = self.queue_guard().goals.is_empty();
+            self.idle_state.seconds_since_activity = self.heartbeat_secs.load(Ordering::SeqCst);
+            self.idle_state.objectives_processed = self.task_completion_count;
+            // Bind first: the queue guard must be dropped before the
+            // assignment mutably borrows self.idle_state.
+            let queue_empty = self.queue_guard().goals.is_empty();
+            self.idle_state.queue_empty = queue_empty;
 
             let strategic: Vec<crate::scheduler::cooboploop::strategic::StrategicObjectiveRecord> =
                 match self.strategic_registry.lock() {
@@ -61,7 +66,7 @@ impl LoopRunner {
                     Err(_) => Vec::new(),
                 };
 
-            let (useful_work, inactivity) = idle_state.evaluate_useful_work(&strategic);
+            let (useful_work, inactivity) = self.idle_state.evaluate_useful_work(&strategic);
 
             if useful_work.is_empty() {
                 if let Some(inactivity_event) = inactivity {
@@ -319,13 +324,21 @@ impl LoopRunner {
                             results.len(),
                             successful
                         );
+                        // Feed honest maintenance currency into idle state
+                        // (§10): maintenance is current only when every task
+                        // succeeded (or none was due).
+                        self.idle_state.maintenance_current =
+                            results.is_empty() || results.iter().all(|r| r.success);
                     }
                     Err(e) => {
                         tracing::warn!("Autonomous maintenance failed: {}", e);
+                        // Maintenance did not run: honest state is NOT current.
+                        self.idle_state.maintenance_current = false;
                     }
                 }
             } else {
                 tracing::warn!("Autonomous maintenance: failed to initialize database");
+                self.idle_state.maintenance_current = false;
             }
         }
         // Wire memory hierarchy maintenance into cycle (Architecture §14):

@@ -25,6 +25,11 @@ pub struct CooboploopToolsHandler {
     self_improvement_pipeline:
         Arc<Mutex<crate::scheduler::cooboploop::self_improvement::SelfImprovementPipeline>>,
     pending_opportunities: Arc<Mutex<Vec<crate::scheduler::cooboploop::opportunity::IntakeResult>>>,
+    /// Durable backing for pending external opportunities (Fix 17c): the
+    /// opportunity_intake_results table survives restarts and the pending
+    /// backlog is restored into `pending_opportunities` at construction.
+    opportunity_store:
+        Arc<Mutex<crate::scheduler::cooboploop::opportunity::OpportunityResultStore>>,
     strategic_registry:
         Arc<Mutex<crate::scheduler::cooboploop::strategic::StrategicObjectiveRegistry>>,
     mission: Arc<Mutex<String>>,
@@ -50,6 +55,35 @@ impl CooboploopToolsHandler {
                 .map_err(|error| {
                     crate::api::mcp::handlers::HandlerInitError::new("cooboploop", &error)
                 })?;
+        // Durable backing for external opportunity intake (Fix 17c): open the
+        // opportunity_intake_results store and restore the pending (unreviewed)
+        // backlog so get_pending_external_opportunities and review_opportunity
+        // work after a restart.
+        let opportunity_store =
+            crate::scheduler::cooboploop::opportunity::OpportunityResultStore::open(&database_path)
+                .map_err(|error| {
+                    crate::api::mcp::handlers::HandlerInitError::new("cooboploop", &error)
+                })?;
+        let opportunity_store_arc = Arc::new(Mutex::new(opportunity_store));
+        let restored_pending: Vec<crate::scheduler::cooboploop::opportunity::IntakeResult> = {
+            let store = match opportunity_store_arc.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            match store.load_pending() {
+                Ok(items) => {
+                    tracing::debug!(
+                        count = items.len(),
+                        "Restored pending external opportunities from persistence"
+                    );
+                    items
+                }
+                Err(error) => {
+                    tracing::warn!("Failed to restore pending external opportunities: {error}");
+                    Vec::new()
+                }
+            }
+        };
         let strategic_registry =
             crate::scheduler::cooboploop::strategic::StrategicObjectiveRegistry::open(
                 &database_path,
@@ -256,7 +290,8 @@ impl CooboploopToolsHandler {
                 crate::scheduler::cooboploop::hardware::HardwareDiscovery::new(),
             )),
             self_improvement_pipeline,
-            pending_opportunities: Arc::new(Mutex::new(Vec::new())),
+            pending_opportunities: Arc::new(Mutex::new(restored_pending)),
+            opportunity_store: opportunity_store_arc,
             strategic_registry: Arc::clone(&strategic_registry_arc),
             mission: Arc::new(Mutex::new(persisted_mission)),
             mission_store,

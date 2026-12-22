@@ -1,6 +1,6 @@
 //! Experience recording for the CoObOpLoop.
 
-use crate::experience::types::ExperienceType;
+use crate::experience::types::{ExperienceOutcome, ExperienceType};
 use crate::scheduler::cooboploop::loop_runner_engine::{LoopRunner, LoopStage};
 
 /// Record experience after each cycle completion.
@@ -11,6 +11,27 @@ pub fn record_experience(runner: &mut LoopRunner) {
     if let Some(ref goal) = runner.selected_goal {
         let execution = runner.execution_result.as_deref().unwrap_or("unknown");
         let is_success = execution == "completed";
+
+        // Capabilities the registry proves available (level >= 0.5), read
+        // from the live registry. Honest data only: empty when the goal
+        // declares no required capabilities instead of inventing entries.
+        let proven_capabilities: Vec<String> = {
+            let registry = match runner.capability_registry.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            goal.required_capabilities
+                .iter()
+                .filter(|name| {
+                    let cap_id =
+                        crate::scheduler::cooboploop::capability::CapabilityId::from_string(name);
+                    registry
+                        .get(&cap_id)
+                        .is_some_and(|assessment| assessment.level >= 0.5)
+                })
+                .map(|name| format!("capability:{name}"))
+                .collect()
+        };
 
         let experience = crate::experience::types::Experience::new(
             format!("CoObOpLoop cycle: {}", goal.title),
@@ -45,6 +66,62 @@ pub fn record_experience(runner: &mut LoopRunner) {
             Vec::new()
         };
         exp.tags = vec![goal.title.clone(), execution.to_string()];
+
+        // True execution outcome: Experience::new defaults to
+        // OutcomeKind::Success, so non-success cycles must overwrite it or
+        // every consumer (LearningPipeline capability delta, coordinator
+        // metrics, experience_records.final_outcome) sees a false success.
+        exp.outcome = if is_success {
+            ExperienceOutcome::success()
+        } else if execution == "failed" {
+            let reason = if runner.post_task_evaluation.unexpected_problems.is_empty() {
+                execution.to_string()
+            } else {
+                runner.post_task_evaluation.unexpected_problems.join("; ")
+            };
+            ExperienceOutcome::failure(reason)
+        } else {
+            ExperienceOutcome::unknown()
+        };
+
+        // Learning fields (§15 / T10.9-T10.12), derived only from real
+        // cycle state: registry-proven capabilities, actual failure causes,
+        // and actual capability limitations. Never fabricated.
+        exp.successful_strategies = if is_success {
+            proven_capabilities.clone()
+        } else {
+            Vec::new()
+        };
+        exp.unsuccessful_strategies = if is_success {
+            Vec::new()
+        } else if runner.post_task_evaluation.unexpected_problems.is_empty() {
+            vec![execution.to_string()]
+        } else {
+            runner.post_task_evaluation.unexpected_problems.clone()
+        };
+        exp.discovered_constraints = if is_success {
+            Vec::new()
+        } else {
+            let mut constraints = Vec::new();
+            if let Some(ref limitation) = runner.post_task_evaluation.capability_limitation {
+                constraints.push(limitation.clone());
+            }
+            for problem in &runner.post_task_evaluation.unexpected_problems {
+                if !constraints.contains(problem) {
+                    constraints.push(problem.clone());
+                }
+            }
+            constraints
+        };
+        exp.discovered_capabilities = proven_capabilities.clone();
+
+        tracing::debug!(
+            "record_experience: goal '{}' outcome {:?}, proven capabilities: {}, unsuccessful strategies: {}",
+            goal.title,
+            exp.outcome.kind,
+            exp.discovered_capabilities.len(),
+            exp.unsuccessful_strategies.len()
+        );
 
         runner.latest_experience = Some(exp.clone());
         // Keep the research cascade's tier-3 input in sync

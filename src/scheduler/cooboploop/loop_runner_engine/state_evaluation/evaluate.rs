@@ -51,9 +51,12 @@ pub fn evaluate_current_state(runner: &mut LoopRunner) {
     // This ensures should_wait() reflects the actual system state, not stale defaults.
     let queue_depth = runner.queue_guard().len();
     runner.idle_state.queue_empty = queue_depth == 0;
-    runner.idle_state.problems_count = u32::try_from(work_categories.len()).unwrap_or(u32::MAX);
+    // Feed honest counts from the post-task evaluation (the actual recorded
+    // unexpected problems and knowledge gaps), not work-category proxies.
+    runner.idle_state.problems_count =
+        u32::try_from(runner.post_task_evaluation.unexpected_problems.len()).unwrap_or(u32::MAX);
     runner.idle_state.knowledge_gaps_count =
-        u32::try_from(capability_gaps.len()).unwrap_or(u32::MAX);
+        u32::try_from(runner.post_task_evaluation.knowledge_gaps.len()).unwrap_or(u32::MAX);
     runner.idle_state.relevant_capability_gaps = !capability_gaps.is_empty();
     // External opportunities: check if any strategic objectives are pending.
     runner.idle_state.external_opportunities_available = !strategic_objectives.is_empty();

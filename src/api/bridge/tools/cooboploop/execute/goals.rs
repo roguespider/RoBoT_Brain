@@ -213,3 +213,21 @@ pub async fn execute_cooboploop_update_goal_status(
         None => ToolOutput::error(format!("Invalid status: {}", input.new_status)),
     }
 }
+
+/// Execute cooboploop_delete_objective
+pub async fn execute_cooboploop_delete_objective(
+    input: CooboploopDeleteObjectiveInput,
+    queue: &Arc<Mutex<ObjectiveQueue>>,
+) -> ToolOutput {
+    let mut queue = match queue.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    match queue.remove_goal(&input.goal_id) {
+        Ok(removed) => ToolOutput::success(serde_json::json!({
+            "deleted": removed,
+            "goal_id": input.goal_id,
+        })),
+        Err(e) => ToolOutput::error(e),
+    }
+}

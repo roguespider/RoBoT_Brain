@@ -77,6 +77,19 @@ impl std::fmt::Debug for CooboploopUpdateGoalStatusInput {
     }
 }
 
+/// Tool: Delete an objective
+#[derive(Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CooboploopDeleteObjectiveInput {
+    pub goal_id: String,
+}
+impl std::fmt::Debug for CooboploopDeleteObjectiveInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CooboploopDeleteObjectiveInput")
+            .field("goal_id", &self.goal_id)
+            .finish()
+    }
+}
+
 /// Tool: Run source discovery
 #[derive(Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CooboploopRunSourceDiscoveryInput {

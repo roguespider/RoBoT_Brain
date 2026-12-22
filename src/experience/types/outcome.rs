@@ -90,4 +90,14 @@ impl ExperienceOutcome {
             duration_ms: None,
         }
     }
+
+    /// Outcome could not be determined.
+    pub fn unknown() -> Self {
+        Self {
+            kind: OutcomeKind::Unknown,
+            message: None,
+            error: None,
+            duration_ms: None,
+        }
+    }
 }
