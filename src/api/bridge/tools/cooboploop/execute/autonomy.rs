@@ -183,7 +183,18 @@ pub async fn execute_cooboploop_run_opportunity_intake(
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        pending.extend(deferred_results);
+        // Memory-level uniqueness mirroring the SQLite layer's record_result
+        // dedup: deterministic opportunity ids mean re-intake of the same
+        // source yields the same id, so append a deferred result only when no
+        // existing pending entry already carries that opportunity_id.
+        for result in deferred_results {
+            let already_pending = pending
+                .iter()
+                .any(|existing| existing.opportunity_id == result.opportunity_id);
+            if !already_pending {
+                pending.push(result);
+            }
+        }
     }
     // Wire: enqueue accepted opportunities into the objective queue
     let accepted_count = {

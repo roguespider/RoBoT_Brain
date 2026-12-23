@@ -7,6 +7,31 @@
 use super::http::retry_with_backoff;
 use super::types::{ExternalSource, Opportunity};
 
+/// FNV-1a 64-bit hash with a configurable offset basis; used to derive a
+/// stable opportunity id from a source+title key.
+fn fnv1a64(data: &[u8], offset_basis: u64) -> u64 {
+    let mut hash = offset_basis;
+    for byte in data {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Deterministic UUID derived from a stable source+title key so the same
+/// external feed maps to the same opportunity id across cycles and
+/// processes, enabling KnowledgeStore deduplication (CoObOpLoop.md §17).
+/// Two fixed FNV-1a offset bases (K1, K2) are packed into one u128; the
+/// random-per-call `Uuid::new_v4()` identity is replaced so dedup markers
+/// can match across discovery cycles.
+fn stable_opportunity_uuid(key: &str) -> uuid::Uuid {
+    const K1: u64 = 0xcbf2_9ce4_8422_2325;
+    const K2: u64 = 0x9e37_79b9_7f4a_7c15;
+    let h1 = fnv1a64(key.as_bytes(), K1);
+    let h2 = fnv1a64(key.as_bytes(), K2);
+    uuid::Uuid::from_u128(((h1 as u128) << 64) | (h2 as u128))
+}
+
 /// Opportunity adapter trait (§17 / T12.2).
 pub trait OpportunityAdapter {
     fn name(&self) -> &str;
@@ -122,12 +147,8 @@ impl OpportunityAdapter for FiverrAdapter {
                 .collect::<Vec<_>>()
                 .join("/")
         };
-        let id = match url.parse::<uuid::Uuid>() {
-            Ok(uuid) => uuid.to_string(),
-            Err(_) => uuid::Uuid::new_v4().to_string(),
-        };
         Opportunity {
-            id: format!("fiverr_{id}"),
+            id: stable_opportunity_uuid(&format!("fiverr:{}", title)).to_string(),
             title,
             source_type: ExternalSource::Fiverr,
             requirements: vec!["Freelance gig from Fiverr".to_string()],
@@ -245,7 +266,7 @@ impl OpportunityAdapter for UpworkAdapter {
                 .unwrap_or_else(|| url.to_string())
         };
         Opportunity {
-            id: format!("upwork_{}", uuid::Uuid::new_v4()),
+            id: stable_opportunity_uuid(&format!("upwork:{}", title)).to_string(),
             title,
             source_type: ExternalSource::Upwork,
             requirements: vec!["External project from Upwork".to_string()],
@@ -370,7 +391,7 @@ impl OpportunityAdapter for GitHubIssuesAdapter {
             url.to_string()
         };
         Opportunity {
-            id: format!("github_{}", uuid::Uuid::new_v4()),
+            id: stable_opportunity_uuid(&format!("github:{}", title)).to_string(),
             title,
             source_type: ExternalSource::GitHubIssues,
             requirements: vec!["External issue/feature from GitHub".to_string()],

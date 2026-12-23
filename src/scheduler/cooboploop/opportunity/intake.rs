@@ -1,11 +1,15 @@
 // /src/CoObOpLoop/opportunity/intake.rs
 // Opportunity intake pipeline (§T12.6 — T12.15 / §17 / T-COO-48).
 //
-// Partial: process() executes all evaluation stages (understand, estimate,
-// capability_check, resource_check, risk_check, value_check, decide).
-// No live external feeds — adapters exist but fetch() results are not wired into
-// the objective queue (see COO-13). `pending_opportunities` is maintained by the
-// handler but not fully integrated into objective queue evaluation.
+// process() executes every §17 pipeline stage in order (parse is performed by
+// the source adapters; understand, estimate, capability check, resource check,
+// risk check, value check, then the accept/reject/defer decision). Live external
+// feeds are wired: ExternalOpportunitySource::discover runs this pipeline and
+// collect_objectives enqueues resulting goals every cognitive cycle. The
+// never-auto-accept policy parks deferred opportunities as GoalStatus::Deferred
+// queue goals which select_objective never dispatches, surfaced for human review
+// via the handler's pending_opportunities backlog (durable through
+// OpportunityResultStore).
 
 use super::types::{
     IntakeDecision, IntakeResult, Opportunity, ResourceAssessment, RiskAssessment, ValueAssessment,

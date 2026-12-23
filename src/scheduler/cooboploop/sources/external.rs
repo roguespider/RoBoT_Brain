@@ -1,8 +1,11 @@
 //! External opportunity source provider (§3.2).
 //!
 //! Queries KnowledgeStore to avoid duplicating already-processed external opportunities.
-//! Stub adapters that return empty results when external API keys are not configured.
-//! Live fetching requires integration with external APIs (reqwest/ureq) with proper credentials.
+//! Adapters perform live HTTP fetching with retry/backoff and rate limiting.
+//! discover() skips opportunities whose ids are already marked in the
+//! KnowledgeStore and records a marker (tag "external_opportunity_processed")
+//! for each processed opportunity; opportunity ids are deterministic UUIDs
+//! derived from source+title.
 //! See architecture spec §17 for adapter requirements.
 //!
 //! Features:
@@ -15,10 +18,13 @@
 //!   (ObjectiveSourceRegistry::discover_all)
 
 use super::super::opportunity::{
-    FiverrAdapter, GitHubIssuesAdapter, OpportunityAdapter, OpportunityIntake, UpworkAdapter,
+    FiverrAdapter, GitHubIssuesAdapter, Opportunity, OpportunityAdapter, OpportunityIntake,
+    UpworkAdapter,
 };
 use super::super::queue::{AgentGoal, GoalStatus};
 use super::types::{ExternalSource, ObjectiveSource};
+use crate::knowledge::KnowledgeItem;
+use crate::knowledge::types::{KnowledgeSource, KnowledgeType};
 use std::sync::Arc;
 #[cfg(feature = "http")]
 use std::thread;
@@ -91,6 +97,58 @@ impl ExternalOpportunitySource {
             None => Vec::new(),
         }
     }
+
+    /// Process one external opportunity through the intake pipeline (§17).
+    /// Opportunities whose ids are already marked processed (present in
+    /// `processed_ids`) are skipped; otherwise the full evaluation runs and
+    /// the dedup marker is recorded via `mark_processed`.
+    fn process_opportunity(
+        &self,
+        opportunity: &Opportunity,
+        current_goals: &[AgentGoal],
+        processed_ids: &std::collections::HashSet<String>,
+    ) -> Option<AgentGoal> {
+        if processed_ids.contains(&opportunity.id) {
+            tracing::debug!(
+                opportunity_id = %opportunity.id,
+                "Skipping external opportunity: already processed"
+            );
+            return None;
+        }
+        // Fix 18a: Use the shared capability registry when available.
+        let fallback_reg = crate::scheduler::cooboploop::capability::CapabilityRegistry::new();
+        let cap_reg = self
+            .capability_registry
+            .as_ref()
+            .map(|arc| arc.lock().unwrap_or_else(|p| p.into_inner()));
+        let cap_ref: &crate::scheduler::cooboploop::capability::CapabilityRegistry =
+            cap_reg.as_deref().unwrap_or(&fallback_reg);
+        let result = OpportunityIntake::new().process(opportunity, cap_ref, current_goals);
+        self.mark_processed(opportunity);
+        OpportunityIntake::intake_result_to_goal(&result, current_goals)
+    }
+
+    /// Record a dedup marker for a processed opportunity (tag
+    /// "external_opportunity_processed") so later discovery cycles skip it.
+    /// Confidence is deliberately low (0.1) so dedup markers are pruned first
+    /// under store pressure (graceful degradation) and never qualify as
+    /// mature knowledge.
+    fn mark_processed(&self, opportunity: &Opportunity) {
+        if let Some(knowledge_store) = &self.knowledge_store {
+            let marker = KnowledgeItem::new(
+                opportunity.id.clone(),
+                KnowledgeType::Fact,
+                format!(
+                    "External opportunity processed by intake: {} (id {})",
+                    opportunity.title, opportunity.id
+                ),
+                0.1,
+                KnowledgeSource::Tool,
+                vec!["external_opportunity_processed".to_string()],
+            );
+            knowledge_store.add(marker);
+        }
+    }
 }
 
 impl super::ObjectiveSourceProvider for ExternalOpportunitySource {
@@ -125,7 +183,7 @@ impl super::ObjectiveSourceProvider for ExternalOpportunitySource {
     }
 
     /// Wired external opportunity discovery (§3.2 / T-COO-40).
-    /// Uses stub adapters (Fiverr, Upwork, GitHub) to fetch opportunities.
+    /// Uses live HTTP adapters (Fiverr, Upwork, GitHub) to fetch opportunities.
     /// Queries KnowledgeStore to avoid duplicating already-processed external opportunities.
     /// Per CoObOpLoop.md §3: only genuinely detected objectives SHALL enter the queue.
     ///
@@ -135,27 +193,23 @@ impl super::ObjectiveSourceProvider for ExternalOpportunitySource {
     /// GitHub authentication: when GITHUB_TOKEN env var is set, uses the GitHub API
     /// (https://api.github.com/search/issues?q=...) instead of the public search URL.
     fn discover(&self) -> Vec<AgentGoal> {
-        let intake = OpportunityIntake::new();
         let mut goals: Vec<AgentGoal> = Vec::new();
         // Fix 18i: snapshot current objectives once so intake can derive
         // dependencies and compatibility against real queue state (§3.2).
         let current_goals = self.current_queue_snapshot();
 
-        // Check knowledge store for existing external opportunity processing
+        // Deduplication (§17): collect the ids of opportunities already marked
+        // processed in the KnowledgeStore so this cycle skips them instead of
+        // duplicating goal rows. Built once before the adapter loops.
+        let mut processed_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         if let Some(knowledge_store) = &self.knowledge_store {
-            let all_items = knowledge_store.get_all();
-            for item in all_items {
+            for item in knowledge_store.get_all() {
                 if item
                     .tags
                     .iter()
                     .any(|tag| tag == "external_opportunity_processed")
                 {
-                    tracing::debug!(
-                        knowledge_id = %item.id,
-                        "Skipping external opportunity: already processed"
-                    );
-                    // Already processed - skip to avoid duplication
-                    return goals;
+                    processed_ids.insert(item.id.to_string());
                 }
             }
         }
@@ -239,18 +293,8 @@ impl super::ObjectiveSourceProvider for ExternalOpportunitySource {
                     "External opportunity fetch completed"
                 );
                 for opportunity in opportunities {
-                    // Fix 18a: Use the shared capability registry when available.
-                    let fallback_reg =
-                        crate::scheduler::cooboploop::capability::CapabilityRegistry::new();
-                    let cap_reg = self
-                        .capability_registry
-                        .as_ref()
-                        .map(|arc| arc.lock().unwrap_or_else(|p| p.into_inner()));
-                    let cap_ref: &crate::scheduler::cooboploop::capability::CapabilityRegistry =
-                        cap_reg.as_deref().unwrap_or(&fallback_reg);
-                    let result = intake.process(&opportunity, cap_ref, &current_goals);
                     if let Some(goal) =
-                        OpportunityIntake::intake_result_to_goal(&result, &current_goals)
+                        self.process_opportunity(&opportunity, &current_goals, &processed_ids)
                     {
                         goals.push(goal);
                     }
@@ -278,20 +322,9 @@ impl super::ObjectiveSourceProvider for ExternalOpportunitySource {
             ];
 
             for adapter in adapters {
-                let opportunities = adapter.fetch();
-                for opportunity in opportunities {
-                    // Fix 18a: Use the shared capability registry when available.
-                    let fallback_reg =
-                        crate::scheduler::cooboploop::capability::CapabilityRegistry::new();
-                    let cap_reg = self
-                        .capability_registry
-                        .as_ref()
-                        .map(|arc| arc.lock().unwrap_or_else(|p| p.into_inner()));
-                    let cap_ref: &crate::scheduler::cooboploop::capability::CapabilityRegistry =
-                        cap_reg.as_deref().unwrap_or(&fallback_reg);
-                    let result = intake.process(&opportunity, cap_ref, &current_goals);
+                for opportunity in adapter.fetch() {
                     if let Some(goal) =
-                        OpportunityIntake::intake_result_to_goal(&result, &current_goals)
+                        self.process_opportunity(&opportunity, &current_goals, &processed_ids)
                     {
                         goals.push(goal);
                     }
