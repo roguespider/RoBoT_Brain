@@ -324,14 +324,12 @@ impl SelfImprovementPipeline {
         Ok(proposal)
     }
 
-    /// Sandbox test: writes proposal JSON to temp directory, verifies round-trip,
-    /// cleans up artifacts (§14 / T-COO-46). Minimal file-based sandbox; full
-    /// isolated environment sandbox is a future upgrade.
-    /// Sandbox test: creates an isolated sandbox directory, writes proposal
-    /// and rollback artifacts, verifies serialization integrity, executes
-    /// a simulated test of the proposal changes, verifies rollback readiness,
-    /// and cleans up (§14 / T-COO-46). Full isolated environment sandbox
-    /// with external validation is operational.
+    /// Sandbox test: creates a file-based sandbox directory under the OS temp
+    /// directory, writes the proposal JSON and a rollback-state artifact,
+    /// verifies the proposal serialization round-trips byte-exactly, verifies
+    /// the rollback artifact reports ready, runs a simulated test of the
+    /// proposal changes, confirms all artifacts are intact, then removes the
+    /// sandbox directory (§14 / T-COO-46).
     fn sandbox_test(proposal: &SelfImprovementProposal) -> Result<(), String> {
         // Create isolated sandbox directory
         let sandbox_id = uuid::Uuid::new_v4();
@@ -420,9 +418,12 @@ impl SelfImprovementPipeline {
         Ok(())
     }
 
-    /// Verify proposal completeness, rollback/apply-gate presence,
-    /// executable integrity, change safety, and external validation (§14 / T-COO-46).
-    /// Full proposal verification with external validation is operational.
+    /// Verify proposal completeness (non-empty title, description, changes,
+    /// risk assessment, benefit estimate, and plan), change safety (no empty
+    /// or NUL-containing change entries), plan controls (a rollback step and
+    /// an Apply-boundary step must be present), runtime executable integrity,
+    /// proposal JSON serialization round-trip, and rollback-state readiness
+    /// when a rollback state file exists (§14 / T-COO-46).
     fn verify_proposal(proposal: &SelfImprovementProposal, plan: &[String]) -> Result<(), String> {
         // Basic completeness checks
         if proposal.title.trim().is_empty()
@@ -493,10 +494,13 @@ impl SelfImprovementPipeline {
         Ok(())
     }
 
-    /// Deploy proposal manifest: writes staged JSON, verifies rollback
-    /// readiness, atomically renames to applied path, records measurement,
-    /// and ensures rollback mechanism is operational (§14 / T-COO-46).
-    /// Full deployment with rollback and measurement is operational.
+    /// Deploy proposal manifest: creates a proposals directory beside the
+    /// current executable, writes a rollback mechanism artifact and the
+    /// staged proposal JSON, verifies the rollback artifact reports ready,
+    /// atomically renames the staged manifest to the applied path (removing
+    /// the staged file if the rename fails), then confirms the deployed
+    /// artifact and rollback mechanism exist before returning the deployed
+    /// path (§14 / T-COO-46).
     fn deploy_manifest(proposal: &SelfImprovementProposal) -> Result<std::path::PathBuf, String> {
         let executable = std::env::current_exe()
             .map_err(|error| format!("resolve executable for deployment: {error}"))?;
