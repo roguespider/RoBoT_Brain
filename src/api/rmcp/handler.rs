@@ -15,15 +15,30 @@ use crate::api::rmcp::types::McpServerHandler;
 
 /// Create a new RMCP server with stdio transport
 pub async fn run_stdio_server(name: &str, version: &str, context: Arc<McpContext>) -> Result<()> {
-    // Initialize stderr logging via tracing-subscriber (replaces deprecated MCP logging)
-    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(env_filter);
-    subscriber.try_init().unwrap_or_else(|e| {
-        tracing::warn!("Failed to initialize tracing subscriber: {e}");
-    });
+    // Install the tracing subscriber only if the process entry point has
+    // not already done so (Architecture Chapter 31: logging begins before
+    // subsystem init). An already-active subscriber is kept, so a second
+    // install is a no-op, never a panic.
+    if crate::api::bridge::logging::logging_initialized() {
+        tracing::debug!("tracing subscriber already active; keeping the existing one");
+    } else {
+        let env_filter =
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|e| {
+                tracing::debug!("RUST_LOG not set or invalid ({e}); defaulting to info");
+                tracing_subscriber::EnvFilter::new("info")
+            });
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(env_filter);
+        match subscriber.try_init() {
+            Ok(()) => {
+                tracing::info!("RMCP stdio tracing subscriber installed");
+            }
+            Err(e) => {
+                tracing::warn!("Failed to initialize tracing subscriber: {e}");
+            }
+        }
+    }
 
     eprintln!("[RoBoT] Starting MCP server '{}' v{}", name, version);
     eprintln!("[RoBoT] MCP Protocol: 2025-03-26");
@@ -105,10 +120,17 @@ pub async fn run_stdio_server(name: &str, version: &str, context: Arc<McpContext
         match method {
             "initialize" => {
                 let info = handler.get_info();
+                // MCP InitializeResult must carry protocolVersion; echo the
+                // client's requested version, defaulting to the server's own.
+                let protocol_version = params
+                    .get("protocolVersion")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("2025-03-26");
                 let response = serde_json::json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
+                        "protocolVersion": protocol_version,
                         "capabilities": info.capabilities,
                         "serverInfo": {
                             "name": info.server_info.name,
