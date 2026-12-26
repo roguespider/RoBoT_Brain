@@ -50,17 +50,28 @@ pub async fn execute_cooboploop_run_source_discovery(
 }
 
 /// Execute cooboploop_evaluate_goal
+///
+/// G3b: `goal_id` selects a queued goal; when it is absent, the optional
+/// `source` samples an example goal from that source type via
+/// `sources::sample_goal` (which dispatches to every provider's
+/// `sample_goal`) and evaluates the sample instead.
 pub async fn execute_cooboploop_evaluate_goal(
     input: CooboploopEvaluateGoalInput,
     evaluator: &Arc<GoalEvaluator>,
     queue: &Arc<Mutex<ObjectiveQueue>>,
 ) -> ToolOutput {
-    let goal = {
-        let queue = match queue.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        queue.goals.get(&input.goal_id).cloned()
+    let sampled = input.goal_id.is_none();
+    let goal = match input.goal_id.clone() {
+        Some(goal_id) => {
+            let queue = match queue.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            queue.goals.get(&goal_id).cloned()
+        }
+        None => input.source.clone().and_then(|source| {
+            crate::scheduler::cooboploop::sources::sample_goal(&source, "Sample")
+        }),
     };
     match goal {
         Some(g) => {
@@ -70,6 +81,7 @@ pub async fn execute_cooboploop_evaluate_goal(
             ToolOutput::success(serde_json::json!({
                 "status": "evaluated",
                 "goal_id": criteria.goal_id,
+                "sampled": sampled,
                 "expected_value": criteria.expected_value,
                 "probability_of_success": criteria.probability_of_success,
                 "urgency": criteria.urgency,
@@ -83,10 +95,19 @@ pub async fn execute_cooboploop_evaluate_goal(
                 "time_cost": criteria.time_cost,
             }))
         }
-        None => ToolOutput::success(serde_json::json!({
-            "status": "not_found",
-            "goal_id": input.goal_id,
-        })),
+        None => {
+            if input.goal_id.is_none() && input.source.is_none() {
+                ToolOutput::error(
+                    "Provide goal_id to evaluate a queued goal, or source (human, external, system, learning, self_improvement) to sample an example goal",
+                )
+            } else {
+                ToolOutput::success(serde_json::json!({
+                    "status": "not_found",
+                    "goal_id": input.goal_id,
+                    "source": input.source,
+                }))
+            }
+        }
     }
 }
 

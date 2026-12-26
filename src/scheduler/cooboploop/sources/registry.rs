@@ -99,6 +99,23 @@ impl ObjectiveSourceRegistry {
         }
     }
 
+    /// Wire the shared research manager into every provider that supports it
+    /// (G6 / CoObOpLoop.md §11): the learning source uses it to raise a
+    /// TechnologyInvestigation research objective when insufficient
+    /// understanding is detected.
+    pub fn set_research_manager(
+        &mut self,
+        manager: Option<
+            std::sync::Arc<
+                std::sync::Mutex<crate::scheduler::cooboploop::research::ResearchManager>,
+            >,
+        >,
+    ) {
+        for provider in &mut self.providers {
+            provider.set_research_manager(manager.clone());
+        }
+    }
+
     /// Initialize registry with all 5 standard sources (§A.8).
     /// Each provider is instantiated via its `new()` constructor.
     /// Shared references are attached afterwards via [`Self::inject_shared_refs`].

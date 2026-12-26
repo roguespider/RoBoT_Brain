@@ -136,6 +136,11 @@ pub struct AgentGoal {
     /// Learning value.
     pub learning_value: f32,
 
+    /// Probability of successful completion (§3.2 SHOULD-list, doc L88-100):
+    /// for opportunity-derived goals, computed from the intake risk assessment
+    /// and capability readiness; 0.0 for goals whose source does not assess it.
+    pub probability_of_success: f32,
+
     /// Required capabilities.
     pub required_capabilities: Vec<String>,
 
@@ -176,6 +181,7 @@ impl Default for AgentGoal {
             expected_value: 0.0,
             risk: 0.5,
             learning_value: 0.0,
+            probability_of_success: 0.0,
             required_capabilities: Vec::new(),
             dependencies: Vec::new(),
             deadline: None,
@@ -208,6 +214,11 @@ pub struct ObjectiveQueue {
     pub goals: std::collections::HashMap<String, AgentGoal>,
     /// SQLite database connection (for durable persistence).
     pub db: Option<rusqlite::Connection>,
+    /// Count of real terminal task transitions (Completed or Failed) routed
+    /// through `transition()` — the single state-machine choke point shared
+    /// by the loop path (verify) and the MCP path (update_goal_status).
+    /// (doc §21: task completion is distinct from cognitive completion.)
+    pub terminal_transition_count: u32,
 }
 
 impl Default for ObjectiveQueue {
@@ -247,6 +258,7 @@ impl ObjectiveQueue {
                 Self {
                     goals: std::collections::HashMap::new(),
                     db: None,
+                    terminal_transition_count: 0,
                 }
             }
         }
@@ -321,6 +333,14 @@ impl ObjectiveQueue {
             {
                 tracing::debug!("alter resource_requirements column: {e}");
             }
+            if !existing_columns.contains(&"probability_of_success".to_string())
+                && let Err(e) = conn.execute(
+                    "ALTER TABLE objectives ADD COLUMN probability_of_success REAL DEFAULT 0.0",
+                    [],
+                )
+            {
+                tracing::debug!("alter probability_of_success column: {e}");
+            }
 
             conn.execute(
                 "INSERT OR REPLACE INTO objectives (
@@ -328,8 +348,8 @@ impl ObjectiveQueue {
                     deadline, expected_value, risk, learning_value,
                     required_capabilities, dependencies, execution_history,
                     completion_state, creation_timestamp, last_evaluation,
-                    estimated_cost, resource_requirements
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                    estimated_cost, resource_requirements, probability_of_success
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 rusqlite::params![
                     &goal.id,
                     &goal.title,
@@ -353,6 +373,7 @@ impl ObjectiveQueue {
                         .unwrap_or_default(),
                     estimated_cost,
                     resource_reqs,
+                    goal.probability_of_success,
                 ],
             )
             .map_err(|e| format!("INSERT objectives: {e}"))?;
@@ -371,7 +392,7 @@ impl ObjectiveQueue {
         // Fall back to SQLite
         if let Some(ref conn) = self.db {
             let row = conn.query_row(
-                "SELECT id, title, description, priority, source, status, deadline, expected_value, risk, learning_value, required_capabilities, dependencies, execution_history, completion_state, creation_timestamp, last_evaluation, estimated_cost, resource_requirements FROM objectives WHERE id = ?1",
+                "SELECT id, title, description, priority, source, status, deadline, expected_value, risk, learning_value, probability_of_success, required_capabilities, dependencies, execution_history, completion_state, creation_timestamp, last_evaluation, estimated_cost, resource_requirements FROM objectives WHERE id = ?1",
                 [id],
                 |row| {
                     Ok(AgentGoal {
@@ -408,15 +429,16 @@ impl ObjectiveQueue {
                         expected_value: row.get(7)?,
                         risk: row.get(8)?,
                         learning_value: row.get(9)?,
-                        required_capabilities: serde_json::from_str(&row.get::<_, String>(10)?).unwrap_or_default(),
-                        dependencies: serde_json::from_str(&row.get::<_, String>(11)?).unwrap_or_default(),
+                        probability_of_success: row.get(10)?,
+                        required_capabilities: serde_json::from_str(&row.get::<_, String>(11)?).unwrap_or_default(),
+                        dependencies: serde_json::from_str(&row.get::<_, String>(12)?).unwrap_or_default(),
                         deadline: row.get::<_, Option<String>>(6)?.and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok().map(|dt| dt.with_timezone(&chrono::Utc))),
-                        execution_history: serde_json::from_str(&row.get::<_, String>(12)?).unwrap_or_default(),
-                        completion_state: row.get::<_, Option<String>>(13)?,
-                        creation_timestamp: row.get::<_, Option<String>>(14)?.and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok().map(|dt| dt.with_timezone(&chrono::Utc))),
-                        last_evaluation: row.get::<_, Option<String>>(15)?.and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok().map(|dt| dt.with_timezone(&chrono::Utc))),
-                        estimated_cost: row.get::<_, Option<String>>(16)?.and_then(|s| s.parse().ok()),
-                        resource_requirements: serde_json::from_str(&row.get::<_, String>(17)?).unwrap_or_default(),
+                        execution_history: serde_json::from_str(&row.get::<_, String>(13)?).unwrap_or_default(),
+                        completion_state: row.get::<_, Option<String>>(14)?,
+                        creation_timestamp: row.get::<_, Option<String>>(15)?.and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok().map(|dt| dt.with_timezone(&chrono::Utc))),
+                        last_evaluation: row.get::<_, Option<String>>(16)?.and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok().map(|dt| dt.with_timezone(&chrono::Utc))),
+                        estimated_cost: row.get::<_, Option<String>>(17)?.and_then(|s| s.parse().ok()),
+                        resource_requirements: serde_json::from_str(&row.get::<_, String>(18)?).unwrap_or_default(),
                     })
                 },
             ).ok();
@@ -442,14 +464,14 @@ impl ObjectiveQueue {
 
         if let Some(ref conn) = self.db {
             conn.execute(
-                "UPDATE objectives SET title=?2, description=?3, priority=?4, source=?5, status=?6, deadline=?7, expected_value=?8, risk=?9, learning_value=?10, required_capabilities=?11, dependencies=?12, execution_history=?13, completion_state=?14, creation_timestamp=?15, last_evaluation=?16, estimated_cost=?17, resource_requirements=?18 WHERE id=?1",
+                "UPDATE objectives SET title=?2, description=?3, priority=?4, source=?5, status=?6, deadline=?7, expected_value=?8, risk=?9, learning_value=?10, probability_of_success=?19, required_capabilities=?11, dependencies=?12, execution_history=?13, completion_state=?14, creation_timestamp=?15, last_evaluation=?16, estimated_cost=?17, resource_requirements=?18 WHERE id=?1",
                 rusqlite::params![
                     id, goal.title, goal.description, goal.priority, source_str,
                     format!("{:?}", goal.status), deadline, goal.expected_value, goal.risk,
                     goal.learning_value, required_caps, deps, hist, completion,
                     goal.creation_timestamp.map(|d| d.to_rfc3339()).unwrap_or_default(),
                     goal.last_evaluation.map(|d| d.to_rfc3339()).unwrap_or_default(),
-                    estimated_cost, resource_reqs,
+                    estimated_cost, resource_reqs, goal.probability_of_success,
                 ],
             )
             .map_err(|e| format!("UPDATE objectives: {e}"))?;
@@ -470,6 +492,11 @@ impl ObjectiveQueue {
                     goal.status, new_status
                 ));
             }
+            // G13 (doc §21): count real terminal task transitions at the single
+            // state-machine choke point. Completed/Failed are the task-terminal
+            // outcomes; Cancelled/Rejected/Archived are administrative
+            // dispositions, not task completions.
+            let is_task_terminal = matches!(new_status, GoalStatus::Completed | GoalStatus::Failed);
             let old_status = goal.status.clone();
             let status_label = format!("{:?}", new_status);
             goal.status = new_status.clone();
@@ -479,6 +506,9 @@ impl ObjectiveQueue {
                 from_status: old_status,
                 to_status: new_status,
             });
+            if is_task_terminal {
+                self.terminal_transition_count = self.terminal_transition_count.saturating_add(1);
+            }
 
             // Write to SQLite
             if let Some(ref conn) = self.db {
@@ -497,6 +527,32 @@ impl ObjectiveQueue {
             Ok(())
         } else {
             Err(format!("Goal {} not found", id))
+        }
+    }
+
+    /// Activate a goal for execution per the A.1 state machine, under the
+    /// caller's single mutex acquisition: Evaluating -> Accepted -> Queued ->
+    /// Active when select_objective parked the goal in Evaluating, or
+    /// Queued -> Active when the goal was already queued (e.g. enqueued by a
+    /// tool or unblocked). The entire chain lives behind ONE guard acquisition
+    /// by the caller: chaining queue_guard() calls inside closures would
+    /// re-lock the non-reentrant mutex from the owning thread and
+    /// self-deadlock the loop thread holding the queue mutex.
+    pub fn activate_for_execution(&mut self, id: &str) -> Result<(), String> {
+        let current = match self.goals.get(id) {
+            Some(goal) => goal.status.clone(),
+            None => return Err(format!("Goal {id} not found")),
+        };
+        match current {
+            GoalStatus::Evaluating => {
+                self.transition(id, GoalStatus::Accepted)?;
+                self.transition(id, GoalStatus::Queued)?;
+                self.transition(id, GoalStatus::Active)
+            }
+            GoalStatus::Queued => self.transition(id, GoalStatus::Active),
+            other => Err(format!(
+                "goal '{id}' is in state {other:?} and cannot be activated for execution"
+            )),
         }
     }
 
@@ -603,7 +659,7 @@ impl ObjectiveQueue {
     pub fn reload(&mut self) -> Result<(), String> {
         if let Some(ref conn) = self.db {
             let mut stmt = conn
-                .prepare("SELECT id, title, description, priority, source, status, deadline, expected_value, risk, learning_value, required_capabilities, dependencies, execution_history, completion_state, creation_timestamp, last_evaluation, estimated_cost, resource_requirements FROM objectives")
+                .prepare("SELECT id, title, description, priority, source, status, deadline, expected_value, risk, learning_value, probability_of_success, required_capabilities, dependencies, execution_history, completion_state, creation_timestamp, last_evaluation, estimated_cost, resource_requirements FROM objectives")
                 .map_err(|e| format!("prepare reload: {e}"))?;
             let rows = stmt
                 .query_map([], |row| {
@@ -641,32 +697,33 @@ impl ObjectiveQueue {
                         expected_value: row.get(7)?,
                         risk: row.get(8)?,
                         learning_value: row.get(9)?,
-                        required_capabilities: serde_json::from_str(&row.get::<_, String>(10)?)
+                        probability_of_success: row.get(10)?,
+                        required_capabilities: serde_json::from_str(&row.get::<_, String>(11)?)
                             .unwrap_or_default(),
-                        dependencies: serde_json::from_str(&row.get::<_, String>(11)?)
+                        dependencies: serde_json::from_str(&row.get::<_, String>(12)?)
                             .unwrap_or_default(),
-                        execution_history: serde_json::from_str(&row.get::<_, String>(12)?)
+                        execution_history: serde_json::from_str(&row.get::<_, String>(13)?)
                             .unwrap_or_default(),
-                        completion_state: row.get::<_, Option<String>>(13)?,
+                        completion_state: row.get::<_, Option<String>>(14)?,
                         deadline: row.get::<_, Option<String>>(6)?.and_then(|s| {
                             chrono::DateTime::parse_from_rfc3339(&s)
                                 .ok()
                                 .map(|d| d.with_timezone(&chrono::Utc))
                         }),
-                        creation_timestamp: row.get::<_, Option<String>>(14)?.and_then(|s| {
+                        creation_timestamp: row.get::<_, Option<String>>(15)?.and_then(|s| {
                             chrono::DateTime::parse_from_rfc3339(&s)
                                 .ok()
                                 .map(|d| d.with_timezone(&chrono::Utc))
                         }),
-                        last_evaluation: row.get::<_, Option<String>>(15)?.and_then(|s| {
+                        last_evaluation: row.get::<_, Option<String>>(16)?.and_then(|s| {
                             chrono::DateTime::parse_from_rfc3339(&s)
                                 .ok()
                                 .map(|d| d.with_timezone(&chrono::Utc))
                         }),
                         estimated_cost: row
-                            .get::<_, Option<String>>(16)?
+                            .get::<_, Option<String>>(17)?
                             .and_then(|s| s.parse().ok()),
-                        resource_requirements: serde_json::from_str(&row.get::<_, String>(17)?)
+                        resource_requirements: serde_json::from_str(&row.get::<_, String>(18)?)
                             .unwrap_or_default(),
                     })
                 })
@@ -706,72 +763,22 @@ impl ObjectiveQueue {
                 creation_timestamp TEXT,
                 last_evaluation TEXT,
                 estimated_cost REAL,
-                resource_requirements TEXT DEFAULT '[]'
+                resource_requirements TEXT DEFAULT '[]',
+                probability_of_success REAL DEFAULT 0.0
             );",
         )
         .map_err(|e| format!("create objectives table: {}", e))?;
         Ok(Self {
             goals: std::collections::HashMap::new(),
             db: Some(conn),
+            terminal_transition_count: 0,
         })
     }
 }
 
-// ==========================================================
-// Background Worker types — Per Architecture Chapter 23
-// ==========================================================
-
-/// A task in the worker task queue.
-///
-/// Per Architecture §23: each task has a priority, payload, and
-/// optional memory_id for tracking.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct TaskQueue {
-    /// Priority level (higher = more important). 0-255.
-    pub priority: u8,
-    /// Serialized task payload.
-    pub payload: String,
-    /// Optional memory ID this task is associated with.
-    pub memory_id: Option<String>,
-}
-
-impl TaskQueue {
-    /// Create a new task queue entry.
-    pub fn new(priority: u8, payload: String, memory_id: Option<String>) -> Self {
-        Self {
-            priority,
-            payload,
-            memory_id,
-        }
-    }
-}
-
-/// Types of background workers.
-///
-/// Per Architecture §23: each worker type handles a specific
-/// category of background tasks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum WorkerType {
-    /// Memory management worker — handles consolidation, promotion, pruning.
-    Memory,
-    /// Experience worker — records and evaluates experiences.
-    Experience,
-    /// Learning worker — runs learning pipelines, pattern discovery.
-    Learning,
-    /// Knowledge graph worker — maintains graph integrity, extraction.
-    KnowledgeGraph,
-    /// Maintenance worker — cleanup, archiving, statistics.
-    Maintenance,
-}
-
-impl std::fmt::Display for WorkerType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            WorkerType::Memory => write!(f, "memory"),
-            WorkerType::Experience => write!(f, "experience"),
-            WorkerType::Learning => write!(f, "learning"),
-            WorkerType::KnowledgeGraph => write!(f, "knowledge_graph"),
-            WorkerType::Maintenance => write!(f, "maintenance"),
-        }
-    }
-}
+// Background worker types (Architecture Chapter 23) live in
+// `crate::scheduler::{WorkerType, WorkerTask, WorkerPriority,
+// WorkerSupervisor, schedule_task}` — the live worker subsystem
+// (src/workers/) uses those types. The duplicate TaskQueue/WorkerType
+// copies formerly kept here had zero callers (grep-verified) and are
+// removed to eliminate the duplication.

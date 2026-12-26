@@ -27,6 +27,11 @@ pub struct SelfImprovementProposal {
     pub risk_assessment: String,
     pub benefit_estimate: String,
     pub requires_approval: bool,
+    /// G15 (doc §22 L831 "LLMs"): the replaceable LLM provider's reflection
+    /// on this proposal, produced by the GenerateProposal stage from real
+    /// pipeline state. The default provider's honest "No LLM backend is
+    /// configured..." response flows through unchanged.
+    pub llm_reflection: String,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -107,9 +112,12 @@ impl Default for SelfImprovementGuard {
 }
 
 /// Self-improvement pipeline runner.
+use super::capability::{AutonomyLevel, CapabilityId, CapabilityRegistry};
+use super::llm_provider::LlmProvider;
 use super::queue::{AgentGoal, GoalStatus};
 use super::research::ResearchObjective;
 use super::sources::ObjectiveSource;
+use std::sync::{Arc, Mutex};
 
 /// Self-improvement pipeline runner.
 pub struct SelfImprovementPipeline {
@@ -124,6 +132,15 @@ pub struct SelfImprovementPipeline {
     last_deployment: Option<std::path::PathBuf>,
     last_measurement: Option<ImprovementMeasurement>,
     experience_log: Vec<ImprovementExperience>,
+    /// G10 (doc §14): autonomy gate consulted by the Deploy stage. When set,
+    /// unattended deployment requires the pipeline capability's tracked
+    /// autonomy to be SemiAutonomous or higher; when absent, the Deploy
+    /// stage behaves exactly as before (boundary-only gating).
+    autonomy_gate: Option<Arc<Mutex<CapabilityRegistry>>>,
+    /// G15 (doc §22 L831 "LLMs"): replaceable text-generation adapter
+    /// consulted by the GenerateProposal stage. When absent, the stage
+    /// records an honest "no LLM provider configured" reflection.
+    llm_provider: Option<Arc<dyn LlmProvider + Send + Sync>>,
 }
 
 impl SelfImprovementPipeline {
@@ -140,6 +157,71 @@ impl SelfImprovementPipeline {
             last_deployment: None,
             last_measurement: None,
             experience_log: Vec::new(),
+            autonomy_gate: None,
+            llm_provider: None,
+        }
+    }
+
+    /// Wire the autonomy gate (G10 / §14): when set, the Deploy stage only
+    /// performs unattended deployment if the pipeline capability's autonomy is
+    /// SemiAutonomous or higher.
+    pub fn set_autonomy_gate(&mut self, gate: Arc<Mutex<CapabilityRegistry>>) {
+        self.autonomy_gate = Some(gate);
+    }
+
+    /// G15 (doc §22 L831): wire a replaceable LLM provider so the
+    /// GenerateProposal stage produces a real reflection through it. Swapping
+    /// the provider changes the observable proposal output.
+    pub fn set_llm_provider(&mut self, provider: Arc<dyn LlmProvider + Send + Sync>) {
+        self.llm_provider = Some(provider);
+    }
+
+    /// G15 (doc §22 L831): build a prompt from real pipeline state (the
+    /// observed limitation, its recurrence count, total recent failures, the
+    /// modification boundary, and stages entered) and ask the replaceable LLM
+    /// adapter for a reflection. With no provider wired, records an honest
+    /// "no LLM provider configured" note instead of fabricating text.
+    fn generate_proposal_reflection(&self, limitation: &str) -> String {
+        let Some(provider) = self.llm_provider.as_ref() else {
+            return "no LLM provider configured".to_string();
+        };
+        let recurrence_count = self
+            .recent_failures
+            .iter()
+            .filter(|failure| failure.trim() == limitation.trim())
+            .count();
+        let prompt = format!(
+            "Self-improvement pipeline reflection request: limitation='{limitation}' observed {recurrence_count} matching failure(s) of {} recent failure(s); modification boundary={}; {} stage(s) entered so far. Summarize the risk and the safest mitigation in one sentence.",
+            self.recent_failures.len(),
+            self.boundary,
+            self.stage_history.len(),
+        );
+        provider.generate(&prompt)
+    }
+
+    /// Capability identity used for the autonomy gate check (G10). Kept in
+    /// one place so the gate and its log message agree on the identity.
+    fn pipeline_capability_id() -> CapabilityId {
+        CapabilityId::Custom("self_improvement".to_string())
+    }
+
+    /// G10 gate: unattended deployment proceeds only when the autonomy gate
+    /// is absent (legacy behavior) or the pipeline capability's autonomy is
+    /// SemiAutonomous or higher. Poison-tolerant: a poisoned registry lock
+    /// is recovered via into_inner() rather than propagating a failure.
+    fn autonomy_allows_unattended_deploy(&self) -> bool {
+        match self.autonomy_gate {
+            None => true,
+            Some(ref gate) => {
+                let registry = match gate.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                matches!(
+                    registry.get_autonomy(&Self::pipeline_capability_id()),
+                    AutonomyLevel::SemiAutonomous | AutonomyLevel::Autonomous
+                )
+            }
         }
     }
 
@@ -222,6 +304,9 @@ impl SelfImprovementPipeline {
         });
 
         self.enter_stage(ImprovementStage::GenerateProposal);
+        // G15: real text generation through the replaceable LLM adapter,
+        // prompted with genuine pipeline state (not a canned string).
+        let llm_reflection = self.generate_proposal_reflection(&limitation);
         let mut proposal = SelfImprovementProposal {
             title: format!("Prevent recurrence of {limitation}"),
             description: format!(
@@ -233,6 +318,7 @@ impl SelfImprovementPipeline {
             risk_assessment: String::new(),
             benefit_estimate: String::new(),
             requires_approval: true,
+            llm_reflection,
         };
 
         self.enter_stage(ImprovementStage::EstimateBenefitRisk);
@@ -277,9 +363,27 @@ impl SelfImprovementPipeline {
         proposal.requires_approval = self.boundary != ModificationBoundary::Apply;
 
         self.enter_stage(ImprovementStage::Deploy);
-        if !proposal.requires_approval && self.check(&ModificationBoundary::Apply).is_ok() {
+        // G10 (§14): autonomy modulates the Deploy stage. Unattended
+        // deployment requires BOTH the modification boundary to permit Apply
+        // AND the pipeline capability's autonomy to be SemiAutonomous or
+        // higher. When the boundary permits but autonomy does not, the
+        // proposal is converted to one awaiting human approval and the gate
+        // decision is logged; the twelve-stage sequence stays intact and
+        // run() still returns the proposal.
+        let boundary_permits_deploy =
+            !proposal.requires_approval && self.check(&ModificationBoundary::Apply).is_ok();
+        let autonomy_permits_deploy = self.autonomy_allows_unattended_deploy();
+        if boundary_permits_deploy && autonomy_permits_deploy {
             self.last_deployment = Some(Self::deploy_manifest(&proposal)?);
         } else {
+            if boundary_permits_deploy && !autonomy_permits_deploy {
+                proposal.requires_approval = true;
+                tracing::warn!(
+                    target: "autonomy_gate",
+                    "Unattended deploy blocked: capability '{}' autonomy is below SemiAutonomous; proposal awaits human approval",
+                    Self::pipeline_capability_id().key()
+                );
+            }
             self.last_deployment = None;
         }
 

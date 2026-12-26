@@ -28,6 +28,9 @@ pub async fn execute_cooboploop_get_hardware_profile(
         if let Err(error) = registry.update(&profile) {
             tracing::warn!("Failed to update hardware registry: {}", error);
         }
+        // Keep the discovery's current profile honest: the just-detected
+        // profile IS the current one (matches the stored-profile branch).
+        discovery.set_profile(profile.clone());
         discovery.update_snapshots();
         profile
     } else {
@@ -48,6 +51,9 @@ pub async fn execute_cooboploop_get_hardware_profile(
         "status": "ok",
         "profile": profile,
         "selected_runtime_tier": selected_runtime_tier,
+        // Wired getters: discovery state is observable through this tool.
+        "current_profile": discovery.current_profile(),
+        "latest_snapshot": discovery.latest_snapshot(),
     }))
 }
 

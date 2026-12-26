@@ -8,6 +8,13 @@ use super::sources::ObjectiveSource;
 /// Post-task evaluation struct — answers the 10 questions from §8.
 #[derive(Clone)]
 pub struct PostTaskEvaluation {
+    /// ID of the goal this evaluation describes (§8 durability / §13
+    /// "recurring failures"): populated from the selected goal so the
+    /// recurring-failure readers (check_repeated_human_intervention,
+    /// check_failed_experiments, check_execution_reliability,
+    /// check_recovery_procedures) can key persisted rows by goal.
+    pub evaluated_goal_id: Option<String>,
+
     /// Did the task succeed?
     pub did_succeed: bool,
 
@@ -55,6 +62,7 @@ impl PostTaskEvaluation {
     /// Create a new post-task evaluation.
     pub fn new() -> Self {
         Self {
+            evaluated_goal_id: None,
             did_succeed: false,
             verification_confirmed: false,
             unexpected_problems: Vec::new(),
@@ -72,6 +80,7 @@ impl PostTaskEvaluation {
     /// Reset all fields to initial state (Fix 5: prevents vector accumulation
     /// across cycles that would generate duplicate goals with fresh UUIDs).
     pub fn reset(&mut self) {
+        self.evaluated_goal_id = None;
         self.did_succeed = false;
         self.verification_confirmed = false;
         self.unexpected_problems.clear();
@@ -157,6 +166,11 @@ impl Default for PostTaskEvaluation {
 }
 
 impl PostTaskEvaluation {
+    /// Record which goal this evaluation describes (G5 / §8 durability).
+    pub fn set_evaluated_goal_id(&mut self, goal_id: Option<String>) {
+        self.evaluated_goal_id = goal_id;
+    }
+
     pub fn set_did_succeed(&mut self, v: bool) {
         self.did_succeed = v;
     }
@@ -233,5 +247,39 @@ impl PostTaskEvaluation {
             .iter()
             .filter(|r| r.domain == domain)
             .collect()
+    }
+
+    /// Net priority modifier for a goal from learned risk adjustments
+    /// (§15 Learning Feedback: "Learning SHALL allow future Objective
+    /// Evaluation and Planning to improve"). Domains are experience titles;
+    /// a goal belongs to a domain when the domain appears in its title or
+    /// description (case-insensitive containment). Each matching entry
+    /// shifts the modifier by +/- confidence_impact * 0.1, so trust learned
+    /// from past experience observably adjusts future goal selection.
+    pub fn goal_priority_modifier(&self, goal: &AgentGoal) -> f32 {
+        let mut domains: Vec<&str> = self
+            .risk_adjustments
+            .iter()
+            .map(|entry| entry.domain.as_str())
+            .collect();
+        domains.sort_unstable();
+        domains.dedup();
+        let title = goal.title.to_lowercase();
+        let description = goal.description.to_lowercase();
+        let mut modifier = 0.0f32;
+        for domain in domains {
+            let domain_lower = domain.to_lowercase();
+            if title.contains(&domain_lower) || description.contains(&domain_lower) {
+                for entry in self.get_risk_adjustments(domain) {
+                    let sign = if entry.direction == "increase" {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    modifier += sign * entry.confidence_impact * 0.1;
+                }
+            }
+        }
+        modifier
     }
 }

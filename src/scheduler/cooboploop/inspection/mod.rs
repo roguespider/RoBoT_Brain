@@ -3,6 +3,7 @@
 // Directory module: splits inspection.rs into target_checks, system_checks, code_checks.
 
 mod code_checks;
+mod resource_checks;
 mod system_checks;
 mod target_checks;
 
@@ -97,7 +98,14 @@ impl Inspector {
     }
 
     /// Inspect the active operating environment and return detected issues (T8.15).
-    pub fn scan(&mut self) -> Vec<InspectionIssue> {
+    ///
+    /// G9: when an objective queue is supplied, unused-resource detection
+    /// (CoObOpLoop.md §13) runs as part of every scan; its issues flow
+    /// through `issues_to_objectives` into the queue like any other finding.
+    pub fn scan(
+        &mut self,
+        objective_queue: Option<&super::queue::ObjectiveQueue>,
+    ) -> Vec<InspectionIssue> {
         self.issues.clear();
         system_checks::inspect_operating_system(self);
         system_checks::inspect_runtime(self);
@@ -112,6 +120,7 @@ impl Inspector {
         target_checks::inspect_services(self);
         target_checks::inspect_logs(self);
         target_checks::inspect_hardware_interfaces(self);
+        resource_checks::inspect_unused_resources(self, objective_queue);
         code_checks::inspect_tests(self);
         code_checks::inspect_source_code(self);
         code_checks::inspect_dependencies(self);

@@ -6,8 +6,75 @@ use std::sync::{Arc, Mutex};
 
 use crate::api::bridge::tools::ToolOutput;
 use crate::api::bridge::tools::cooboploop::inputs::*;
+use crate::experience::coordinator::ExperienceCoordinator;
+use crate::experience::types::{Experience, ExperienceOutcome, ExperienceType};
+use crate::scheduler::cooboploop::queue::GoalStatus;
 use crate::scheduler::cooboploop::queue::ObjectiveQueue;
 use crate::scheduler::cooboploop::sources::ObjectiveSource;
+
+/// Record an Experience for a manual terminal transition (G17 / doc §15 L567:
+/// "Every completed objective SHOULD produce an Experience record"). Reuses the
+/// canonical coordinator path (the same shared ExperienceBus the loop's
+/// record_experience feeds), so manual Completed/Failed transitions reach the
+/// learning pipeline and durable store without duplicating INSERT logic.
+fn record_manual_terminal_experience(
+    queue: &ObjectiveQueue,
+    coordinator: &Arc<ExperienceCoordinator>,
+    goal_id: &str,
+) {
+    let goal = queue.goals.get(goal_id);
+    let title = goal
+        .map(|g| g.title.clone())
+        .unwrap_or_else(|| goal_id.to_string());
+    let is_success = goal.is_some_and(|g| g.status == GoalStatus::Completed);
+    let status_label = goal
+        .map(|g| format!("{:?}", g.status))
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let mut exp = Experience::new(
+        format!("CoObOpLoop manual transition: {}", title),
+        format!("Goal '{}' manually transitioned to {}", title, status_label),
+        ExperienceType::ToolExecution,
+        Vec::new(),
+    );
+    exp.objective = title.clone();
+    exp.plan = format!("Manual status update for goal '{}'", title);
+    exp.actions = vec![format!("cooboploop_update_goal_status -> {}", status_label)];
+    exp.results = vec![format!("Goal {} transitioned to {}", goal_id, status_label)];
+    exp.failures = if is_success {
+        Vec::new()
+    } else {
+        vec![format!(
+            "Goal {} manually transitioned to {}",
+            goal_id, status_label
+        )]
+    };
+    exp.final_outcome = status_label.clone();
+    exp.confidence = if is_success { 0.9 } else { 0.3 };
+    exp.lessons_learned = if is_success {
+        vec![format!("Successfully completed: {}", title)]
+    } else {
+        Vec::new()
+    };
+    exp.tags = vec!["manual".to_string(), status_label.clone()];
+    exp.outcome = if is_success {
+        ExperienceOutcome::success()
+    } else {
+        ExperienceOutcome::failure(format!(
+            "Goal {} manually transitioned to {}",
+            goal_id, status_label
+        ))
+    };
+
+    // Canonical recording path: the same coordinator (shared ExperienceBus)
+    // the loop's record_experience uses.
+    coordinator.process(exp);
+    tracing::info!(
+        "record_manual_terminal_experience: recorded experience for goal '{}' ({})",
+        title,
+        status_label
+    );
+}
 
 /// Execute cooboploop_enqueue_goal
 pub async fn execute_cooboploop_enqueue_goal(
@@ -82,6 +149,7 @@ pub async fn execute_cooboploop_list_goals(
             "expected_value": goal.expected_value,
             "risk": goal.risk,
             "learning_value": goal.learning_value,
+            "probability_of_success": goal.probability_of_success,
             "deadline": goal.deadline.map(|d| d.to_rfc3339()),
         }));
     }
@@ -130,6 +198,7 @@ pub async fn execute_cooboploop_get_goal(
                 "expected_value": goal.expected_value,
                 "risk": goal.risk,
                 "learning_value": goal.learning_value,
+                "probability_of_success": goal.probability_of_success,
                 "deadline": goal.deadline.map(|d| d.to_rfc3339()),
             }
         })),
@@ -144,6 +213,7 @@ pub async fn execute_cooboploop_get_goal(
 pub async fn execute_cooboploop_update_goal_status(
     input: CooboploopUpdateGoalStatusInput,
     queue: &Arc<Mutex<ObjectiveQueue>>,
+    coordinator: &Arc<ExperienceCoordinator>,
 ) -> ToolOutput {
     let mut queue = match queue.lock() {
         Ok(guard) => guard,
@@ -198,12 +268,22 @@ pub async fn execute_cooboploop_update_goal_status(
     match target_status {
         Some(status) => {
             // Use the queue's transition method which validates via valid_transition().
-            match queue.transition(&input.goal_id, status) {
-                Ok(()) => ToolOutput::success(serde_json::json!({
-                    "status": "updated",
-                    "goal_id": input.goal_id,
-                    "new_status": input.new_status,
-                })),
+            // G17 (doc §15): manual terminal transitions (Completed/Failed)
+            // produce an Experience record through the canonical coordinator,
+            // matching the loop path's record_experience stage.
+            let is_task_terminal = matches!(status, GoalStatus::Completed | GoalStatus::Failed);
+            let transition_result = queue.transition(&input.goal_id, status);
+            match transition_result {
+                Ok(()) => {
+                    if is_task_terminal {
+                        record_manual_terminal_experience(&queue, coordinator, &input.goal_id);
+                    }
+                    ToolOutput::success(serde_json::json!({
+                        "status": "updated",
+                        "goal_id": input.goal_id,
+                        "new_status": input.new_status,
+                    }))
+                }
                 Err(e) => ToolOutput::error(format!(
                     "Transition to '{}' rejected by state machine: {e}",
                     input.new_status

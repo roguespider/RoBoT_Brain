@@ -91,6 +91,7 @@ impl SelfImprovementSource {
     pub fn sample_goal(detail: ImprovementTarget, title: &str) -> AgentGoal {
         AgentGoal {
             id: uuid::Uuid::new_v4().to_string(),
+            probability_of_success: 0.0,
             title: title.to_string(),
             description: format!("Improvement goal: {:?}", detail),
             status: GoalStatus::Discovered,

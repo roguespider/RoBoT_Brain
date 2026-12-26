@@ -209,6 +209,61 @@ impl OpportunityIntake {
         }
     }
 
+    /// Capability readiness for an opportunity (§3.2 SHOULD-list): the
+    /// category-weighted mean over the capability comparison — sufficient
+    /// capabilities count 1.0, uncertain 0.75, insufficient 0.25, and
+    /// unavailable 0.0. An opportunity requiring no capabilities is fully
+    /// ready (1.0), mirroring the evaluator's capability_readiness model.
+    fn capability_readiness(&self, caps: &capability::CapabilityComparison) -> f32 {
+        let total = caps.sufficient.len()
+            + caps.uncertain.len()
+            + caps.insufficient.len()
+            + caps.unavailable.len();
+        if total == 0 {
+            return 1.0;
+        }
+        let weighted = caps.sufficient.len() as f32
+            + caps.uncertain.len() as f32 * 0.75
+            + caps.insufficient.len() as f32 * 0.25;
+        (weighted / total as f32).clamp(0.0, 1.0)
+    }
+
+    /// Probability of successful completion (§3.2 SHOULD-list): a monotonic
+    /// combination of the assessed risk score and capability readiness that
+    /// mirrors the evaluator's established Fix 18i model —
+    /// `(1 - risk) * 0.5 + readiness * 0.5`, clamped to [0, 1]. Both inputs
+    /// are computed from real assessment state (risk_check and
+    /// compare_capabilities), never from a constant.
+    fn probability_of_success(
+        &self,
+        risk_score: f32,
+        caps: &capability::CapabilityComparison,
+    ) -> f32 {
+        let readiness = self.capability_readiness(caps);
+        let risk_factor = (1.0 - risk_score.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        (risk_factor * 0.5 + readiness * 0.5).clamp(0.0, 1.0)
+    }
+
+    /// Learning value (§3.2 SHOULD-list): derived from the opportunity's
+    /// genuine learning signals — the capability-gap fraction (insufficient +
+    /// unavailable over all required capabilities), the uncertainty fraction,
+    /// and novelty (1 - compatibility with current objectives). The 0.1 floor
+    /// is required: select_objective starts at best_priority = 0.0 and selects
+    /// only goals with computed_priority > best_priority, and compute_priority
+    /// multiplies by goal.learning_value — a 0.0 learning value would starve
+    /// the goal forever.
+    fn learning_value(&self, caps: &capability::CapabilityComparison, compatibility: f32) -> f32 {
+        let total = caps.sufficient.len()
+            + caps.uncertain.len()
+            + caps.insufficient.len()
+            + caps.unavailable.len();
+        let denominator = total.max(1) as f32;
+        let gap_fraction = (caps.insufficient.len() + caps.unavailable.len()) as f32 / denominator;
+        let uncertainty_fraction = caps.uncertain.len() as f32 / denominator;
+        let novelty = (1.0 - compatibility.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        (0.1 + 0.3 * gap_fraction + 0.2 * uncertainty_fraction + 0.4 * novelty).clamp(0.0, 1.0)
+    }
+
     /// Compatibility with current objectives (§3.2 SHOULD-list): the fraction
     /// of the opportunity's required capabilities that at least one non-terminal
     /// queued goal already pursues. High overlap means the opportunity aligns
@@ -265,6 +320,11 @@ impl OpportunityIntake {
             &value_assessment,
         );
         let compatibility = self.compatibility_score(&understood, current_goals);
+        // §3.2 SHOULD-list: probability of successful completion and learning
+        // value, both derived from the real assessment inputs computed above
+        // (risk score, capability comparison, compatibility) — never constants.
+        let probability = self.probability_of_success(risk_assessment.score, &cap_compare);
+        let learning = self.learning_value(&cap_compare, compatibility);
         IntakeResult {
             opportunity_id: understood.id.clone(),
             opportunity: understood,
@@ -274,16 +334,20 @@ impl OpportunityIntake {
             value_assessment,
             decision,
             reason: format!(
-                "{}; value_ratio={:.2}, worthwhile={}, has_capability_gap={}, resources_sufficient={}, risk_acceptable={}, compatibility={:.2}",
+                "{}; value_ratio={:.2}, worthwhile={}, has_capability_gap={}, resources_sufficient={}, risk_acceptable={}, compatibility={:.2}, probability_of_success={:.2}, learning_value={:.2}",
                 decision_reason,
                 value_ratio,
                 worthwhile,
                 has_gap,
                 sufficient_resources,
                 acceptable_risk,
-                compatibility
+                compatibility,
+                probability,
+                learning
             ),
             compatibility,
+            probability_of_success: probability,
+            learning_value: learning,
         }
     }
 }
@@ -336,7 +400,8 @@ impl OpportunityIntake {
             source: ObjectiveSource::ExternalOpportunity,
             expected_value: result.opportunity.expected_value,
             risk: result.risk_assessment.score,
-            learning_value: 0.5,
+            learning_value: result.learning_value,
+            probability_of_success: result.probability_of_success,
             required_capabilities: result
                 .opportunity
                 .required_capabilities

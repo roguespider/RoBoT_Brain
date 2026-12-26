@@ -24,9 +24,13 @@ use crate::experience::coordinator::ExperienceCoordinator;
 use crate::experience::types::Experience;
 use crate::planning::engine::types::Plan;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use super::config::LoopRunnerConfig;
+use super::control_plane::{
+    apply_process_config_once, loop_stop_flag, shared_autonomous_operation_enabled,
+    shared_heartbeat_secs, shared_mission, shared_reevaluation_interval_secs,
+};
 use super::enums::{CognitiveCycleStage, CyclePhase, LoopStage};
 use crate::api::bridge::app::agent::AutonomousAgentManager;
 use crate::knowledge::store::KnowledgeStore;
@@ -39,32 +43,32 @@ use crate::workers::MaintenanceScheduler;
 use super::strategy_tracker::StrategyTracker;
 
 /// Main loop controller (Section 23 / T-COO-50).
-/// Process-wide stop flag for the autonomous CoObOpLoop background task.
-///
-/// The background task runs with the LoopRunner value extracted from the
-/// handler's `Arc<Mutex<LoopRunner>>` (via `std::mem::take` in
-/// `CooboploopToolsHandler::new`), so MCP control tools that lock the mutex
-/// cannot signal the running task directly. This shared flag lets
-/// `cooboploop_stop_loop` and deployment graceful shutdown halt the loop
-/// without holding the runner's mutex.
-pub fn loop_stop_flag() -> &'static Arc<AtomicBool> {
-    static FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
-    FLAG.get_or_init(|| Arc::new(AtomicBool::new(false)))
-}
-
 pub struct LoopRunner {
     pub current_stage: LoopStage,
     pub(crate) cycle_count: u32,
-    /// Interior-mutable control-plane state (Fix 18b): shared cells so MCP
-    /// mutations reach the live loop even while the background task owns the
-    /// extracted runner instance (mem::take leaves a placeholder behind).
+    /// Per-instance continuation flag. Stop/start is bridged to the live loop
+    /// through the process-wide `loop_stop_flag()` (the background task checks
+    /// it between cycles), so this cell never needs to cross instances.
     pub(crate) should_continue: Arc<AtomicBool>,
+    /// Cycle budget for should_continue(). Defaults to u32::MAX (unbounded)
+    /// so the autonomously-spawned loop never dies at an arbitrary cap;
+    /// cooboploop_start_loop(max_cycles) and LoopRunnerConfig still impose an
+    /// explicit budget, and start() resets cycle_count so a capped loop can be
+    /// resumed (doc §1 L15 / §7: the loop SHALL NOT terminate).
     pub max_cycles: Arc<AtomicU32>,
+    /// Process-wide shared autonomous-operation flag (Fix 18b): MCP
+    /// set_autonomous_mode reaches the live loop through this cell.
     pub(crate) autonomous_operation_enabled: Arc<AtomicBool>,
     pub phase: CyclePhase,
+    /// Process-wide shared heartbeat interval cell (Fix 18b).
     pub heartbeat_secs: Arc<AtomicU64>,
+    /// Process-wide shared idle reevaluation interval cell (Fix 18b): MCP
+    /// configure_idle_reevaluation_interval reaches the live loop through
+    /// this cell.
     pub reevaluation_interval_secs: Arc<AtomicU64>,
-    pub task_completion_count: u32,
+    /// Task-completion counting lives on the objective queue's transition()
+    /// state machine (single choke point shared by the loop and MCP paths,
+    /// doc §21); LoopRunner no longer carries a per-cycle counter.
     pub cognitive_completion_count: u32,
     pub(crate) latest_experience: Option<Experience>,
     pub(crate) learning_history:
@@ -73,13 +77,17 @@ pub struct LoopRunner {
     pub(crate) post_task_evaluation: PostTaskEvaluation,
     pub(crate) idle_state: IdleState,
     pub(crate) self_improvement_pipeline: Arc<Mutex<SelfImprovementPipeline>>,
-    pub(crate) research_manager: Mutex<ResearchManager>,
+    pub(crate) research_manager: Arc<Mutex<ResearchManager>>,
     pub(crate) capability_registry:
         Arc<Mutex<crate::scheduler::cooboploop::capability::CapabilityRegistry>>,
     pub(crate) objective_source_registry: ObjectiveSourceRegistry,
     pub experience_coordinator: Option<Arc<ExperienceCoordinator>>,
     pub objective_queue: Arc<Mutex<queue::ObjectiveQueue>>,
-    pub(crate) human_handler: HumanActionHandler,
+    /// Shared human-action handler (G11 / doc §16 L621): wrapped in
+    /// Arc<Mutex<>> so the MCP handler and the running loop observe ONE
+    /// audit log — the handler installs its shared instance via
+    /// set_human_handler before the background task extracts this runner.
+    pub(crate) human_handler: Arc<Mutex<HumanActionHandler>>,
     pub(crate) selected_goal: Option<AgentGoal>,
     pub current_plan: Option<Plan>,
     pub execution_result: Option<String>,
@@ -117,6 +125,13 @@ pub struct LoopRunner {
     pub(crate) objective_hierarchy: crate::scheduler::cooboploop::strategic::ObjectiveHierarchy,
     /// Per-cycle environment snapshot populated by observe_state (Fix 14).
     pub(crate) observation_snapshot: Option<CycleObservation>,
+    /// Durable opportunity intake store backing the snapshot's
+    /// opportunity_count (Fix 14 / CoObOpLoop.md §7 OBSERVE). Wrapped in a
+    /// Mutex because the underlying rusqlite connection is Send but not Sync;
+    /// the plain Arc form would make LoopRunner non-Send and break the
+    /// spawn_blocking background task that moves the runner.
+    pub(crate) opportunity_store:
+        Option<Arc<Mutex<crate::scheduler::cooboploop::opportunity::OpportunityResultStore>>>,
     /// Replaceable runtime adapters (Fix 16 / Architecture §22).
     /// When set, plan() and the learning step delegate to these adapters
     /// instead of using hardcoded in-tree implementations.
@@ -131,8 +146,20 @@ pub struct CycleObservation {
     pub queue_depth: usize,
     /// Number of capabilities registered.
     pub capability_count: usize,
+    /// Number of durable experiences stored.
+    pub experience_count: usize,
+    /// Number of pending external opportunities.
+    pub opportunity_count: usize,
     /// Whether hardware profile was available.
     pub hardware_available: bool,
+    /// Detected CPU core count (0 when no hardware profile).
+    pub cpu_cores: u32,
+    /// Total system memory in MB (0 when no hardware profile).
+    pub memory_total_mb: u64,
+    /// Whether a GPU model was detected.
+    pub gpu_present: bool,
+    /// Number of hardware changes from the most recent change detection.
+    pub last_hardware_change_count: usize,
     /// Knowledge store item count.
     pub knowledge_count: usize,
     /// Number of strategic objectives.
@@ -161,35 +188,44 @@ impl LoopRunner {
         let capability_registry_arc = Arc::new(Mutex::new(capability_registry));
         let mut research_manager = ResearchManager::new();
         research_manager.set_capability_registry(Arc::clone(&capability_registry_arc));
+        let research_manager_arc = Arc::new(Mutex::new(research_manager));
+        // G6: wire the shared research manager into this runner's objective
+        // source providers so the learning source can raise
+        // TechnologyInvestigation research objectives when insufficient
+        // understanding is detected (§11 L433-442).
+        let mut objective_source_registry = ObjectiveSourceRegistry::init();
+        objective_source_registry.set_research_manager(Some(Arc::clone(&research_manager_arc)));
         let mut instance = Self {
             current_stage: LoopStage::ObserveState,
             cycle_count: 0,
             should_continue: Arc::new(AtomicBool::new(true)),
-            max_cycles: Arc::new(AtomicU32::new(100)),
-            autonomous_operation_enabled: Arc::new(AtomicBool::new(true)),
+            // Unbounded default (doc §1 L15 / §7): the autonomous loop runs
+            // indefinitely without human restart; an explicit cap via the
+            // start_loop tool or LoopRunnerConfig still bounds it.
+            max_cycles: Arc::new(AtomicU32::new(u32::MAX)),
+            autonomous_operation_enabled: shared_autonomous_operation_enabled(),
             phase: CyclePhase::Observe,
-            heartbeat_secs: Arc::new(AtomicU64::new(0)),
-            reevaluation_interval_secs: Arc::new(AtomicU64::new(60)),
-            task_completion_count: 0,
+            heartbeat_secs: shared_heartbeat_secs(),
+            reevaluation_interval_secs: shared_reevaluation_interval_secs(),
             cognitive_completion_count: 0,
             latest_experience: None,
             learning_history: Vec::new(),
             event_tracer: EventTracer::new(),
             experience_coordinator: coordinator,
             objective_queue: Arc::new(Mutex::new(queue::ObjectiveQueue::new())),
-            human_handler: HumanActionHandler::new(),
+            human_handler: Arc::new(Mutex::new(HumanActionHandler::new())),
             selected_goal: None,
             current_plan: None,
             execution_result: None,
             post_task_evaluation: PostTaskEvaluation::new(),
             idle_state: IdleState::new(60),
             self_improvement_pipeline: Arc::new(Mutex::new(SelfImprovementPipeline::new())),
-            research_manager: Mutex::new(research_manager),
+            research_manager: Arc::clone(&research_manager_arc),
             capability_registry: capability_registry_arc,
-            objective_source_registry: ObjectiveSourceRegistry::init(),
+            objective_source_registry,
             strategic_registry: Arc::new(Mutex::new(StrategicObjectiveRegistry::new())),
             strategic_learning_engine: StrategicLearningEngine::new(),
-            mission: Arc::new(Mutex::new("Mission".to_string())),
+            mission: shared_mission(),
             autonomous_conversation: Mutex::new(AutonomousConversation::new()),
             skill_executor: None,
             autonomous_agent_manager: Arc::new(Mutex::new(AutonomousAgentManager::new())),
@@ -204,9 +240,14 @@ impl LoopRunner {
             objective_hierarchy:
                 crate::scheduler::cooboploop::strategic::ObjectiveHierarchy::default(),
             observation_snapshot: None,
+            opportunity_store: None,
             runtime_adapters: None,
         };
-        config.apply_to(&mut instance);
+        // Fix 18b: config is applied exactly once process-wide (see
+        // control_plane::apply_process_config_once) so placeholder instances
+        // created by mem::take cannot clobber live control-plane state with
+        // defaults.
+        apply_process_config_once(&config, &mut instance);
         instance
     }
 
@@ -284,9 +325,19 @@ impl LoopRunner {
 
     /// Replace the capability registry with the handler's shared DB-backed
     /// instance. Also propagates to the in-runner research manager so its
-    /// tier-4 capability checks use the same registry.
+    /// tier-4 capability checks use the same registry, and gates the
+    /// self-improvement pipeline's Deploy stage on autonomy levels (G10).
     pub fn set_capability_registry(&mut self, registry: Arc<Mutex<CapabilityRegistry>>) {
         self.capability_registry = Arc::clone(&registry);
+        // G10: gate the self-improvement pipeline's Deploy stage on the
+        // incoming (shared) capability registry so autonomy levels control
+        // whether unattended deployment proceeds.
+        match self.self_improvement_pipeline.lock() {
+            Ok(mut pipeline) => pipeline.set_autonomy_gate(Arc::clone(&registry)),
+            Err(poisoned) => poisoned
+                .into_inner()
+                .set_autonomy_gate(Arc::clone(&registry)),
+        }
         match self.research_manager.lock() {
             Ok(mut manager) => manager.set_capability_registry(registry),
             Err(poisoned) => poisoned.into_inner().set_capability_registry(registry),
@@ -307,12 +358,21 @@ impl LoopRunner {
 
     /// Replace the self-improvement pipeline with the handler's shared instance
     /// so the configured modification boundary constrains loop execution (Fix 8).
+    /// The incoming pipeline is gated on this runner's live capability registry
+    /// before adoption so autonomy levels control unattended deploy (G10).
     pub fn set_self_improvement_pipeline(
         &mut self,
         pipeline: Arc<
             Mutex<crate::scheduler::cooboploop::self_improvement::SelfImprovementPipeline>,
         >,
     ) {
+        {
+            let mut incoming = match pipeline.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            incoming.set_autonomy_gate(Arc::clone(&self.capability_registry));
+        }
         self.self_improvement_pipeline = pipeline;
     }
 
@@ -358,6 +418,10 @@ impl LoopRunner {
     }
 
     pub fn start(&mut self) {
+        // Reset the cycle counter on every start so an explicitly capped loop
+        // (max_cycles) can be resumed by calling cooboploop_start_loop again
+        // after it exhausted its budget (doc §7: the loop SHALL NOT terminate).
+        self.cycle_count = 0;
         self.should_continue.store(true, Ordering::SeqCst);
         // Clearing the global stop flag makes any background task (boot task
         // or one spawned by cooboploop_start_loop) resume running cycles.
@@ -489,11 +553,40 @@ impl LoopRunner {
     /// When set, plan() delegates to `runtime_adapters.planning.plan(goal)` and
     /// the learning step delegates to `runtime_adapters.learning.learn(exp)`.
     /// Swapping adapters changes loop behavior without modifying loop code.
+    ///
+    /// G15 (doc §22 L831 "LLMs"): the replaceable LLM provider is also wired
+    /// into this runner's self-improvement pipeline, so the GenerateProposal
+    /// stage calls `LlmProvider::generate()` with real pipeline state.
     pub fn set_runtime_adapters(
         &mut self,
         adapters: Arc<crate::scheduler::cooboploop::llm_provider::DefaultRuntimeAdapters>,
     ) {
+        let llm_provider = Arc::clone(&adapters.llm);
+        match self.self_improvement_pipeline.lock() {
+            Ok(mut pipeline) => pipeline.set_llm_provider(llm_provider),
+            Err(poisoned) => poisoned.into_inner().set_llm_provider(llm_provider),
+        }
         self.runtime_adapters = Some(adapters);
+    }
+
+    /// Install the handler's shared human-action handler (G11 / doc §16
+    /// L621). The MCP human tools and the loop then accumulate ONE audit
+    /// log; called before the background task extracts this runner so the
+    /// live loop instance carries the shared handler.
+    pub fn set_human_handler(&mut self, handler: Arc<Mutex<HumanActionHandler>>) {
+        self.human_handler = handler;
+    }
+
+    /// Set the durable opportunity intake store (Fix 14 / CoObOpLoop.md §7
+    /// OBSERVE).
+    ///
+    /// When set, observe_state counts pending external opportunities from this
+    /// store so the per-cycle snapshot reflects the real intake backlog.
+    pub fn set_opportunity_store(
+        &mut self,
+        store: Arc<Mutex<crate::scheduler::cooboploop::opportunity::OpportunityResultStore>>,
+    ) {
+        self.opportunity_store = Some(store);
     }
 
     pub fn mission(&self) -> String {

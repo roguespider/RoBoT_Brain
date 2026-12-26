@@ -36,6 +36,7 @@ pub fn check_detected_bugs() -> Vec<AgentGoal> {
         let normalized_file = replace_path_seps(&file);
         goals.push(AgentGoal {
             id: format!("detected_bug_{normalized_file}_{line_num}"),
+            probability_of_success: 0.0,
             title: format!("Detected bug: {trigger} in {file}"),
             description: format!("Found '{trigger}' at {file}:{line_num}:\n  {trimmed}"),
             status: GoalStatus::Discovered,
@@ -74,6 +75,7 @@ pub fn check_dependency_problems() -> Vec<AgentGoal> {
             if trimmed.starts_with("# TODO") || trimmed.starts_with("#FIXME") {
                 goals.push(AgentGoal {
                     id: format!("dep_problem_{line_num}"),
+                    probability_of_success: 0.0,
                     title: format!("Dependency issue in Cargo.toml line {line_num}"),
                     description: format!(
                         "Outdated dependency marker in {}: {trimmed}",
@@ -121,6 +123,7 @@ pub fn check_missing_documentation() -> Vec<AgentGoal> {
             .join("; ");
         goals.push(AgentGoal {
             id: "missing_docs_aggregate".to_string(),
+            probability_of_success: 0.0,
             title: format!("{} public items missing documentation", public_items.len()),
             description: format!(
                 "Found {} public functions/types without doc comments.\nSample: {sample}",
@@ -169,6 +172,7 @@ pub fn check_security_reliability() -> Vec<AgentGoal> {
             let file_display = replace_path_seps(file_path);
             goals.push(AgentGoal {
                 id: format!("security_unsafe_{file_display}"),
+                probability_of_success: 0.0,
                 title: format!("{unsafe_count} unsafe block(s) in {file_path}"),
                 description: format!(
                     "Found {unsafe_count} unsafe block(s) in {file_path} (relative path).\n\
@@ -203,6 +207,7 @@ pub fn check_security_reliability() -> Vec<AgentGoal> {
         let normalized_file = replace_path_seps(&file);
         goals.push(AgentGoal {
             id: format!("reliability_unwrap_{normalized_file}_{line_num}"),
+            probability_of_success: 0.0,
             title: format!("Reliability issue: {trigger} in {file}"),
             description: format!("Found '{trigger}' at {file}:{line_num}:\n  {trimmed}"),
             status: GoalStatus::Discovered,
@@ -230,6 +235,7 @@ pub fn check_security_reliability() -> Vec<AgentGoal> {
         let normalized_file = replace_path_seps(&file);
         goals.push(AgentGoal {
             id: format!("reliability_expect_{normalized_file}_{line_num}"),
+            probability_of_success: 0.0,
             title: format!("Reliability issue: {trigger} in {file}"),
             description: format!("Found '{trigger}' at {file}:{line_num}:\n  {trimmed}"),
             status: GoalStatus::Discovered,
@@ -269,6 +275,7 @@ pub fn check_incomplete_implementations() -> Vec<AgentGoal> {
         let normalized_file = replace_path_seps(&file);
         goals.push(AgentGoal {
             id: format!("incomplete_{normalized_file}_{line_num}"),
+            probability_of_success: 0.0,
             title: format!("Incomplete implementation: {trigger} in {file}"),
             description: format!("Found '{trigger}' at {file}:{line_num}:\n  {trimmed}"),
             status: GoalStatus::Discovered,

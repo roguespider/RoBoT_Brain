@@ -84,12 +84,14 @@ pub async fn execute_cooboploop_configure_idle_reevaluation_interval(
         .reevaluation_interval_secs
         .store(interval, Ordering::SeqCst);
     // Fix 18g: Propagate to idle_state which is the value actually compared
-    // at idle.rs should_wait()/periodic reevaluation.
-    runner.idle_state.set_interval(interval);
+    // at idle.rs should_wait()/periodic reevaluation. update_interval is the
+    // write+read path: the returned value is the effective interval the idle
+    // state now uses, reported back to the caller.
+    let effective = runner.idle_state.update_interval(interval);
     ToolOutput::success(serde_json::json!({
         "message": "Idle reevaluation interval configured",
         "status": "ok",
-        "seconds": runner.reevaluation_interval_secs.load(Ordering::SeqCst),
+        "seconds": effective,
     }))
 }
 
@@ -113,6 +115,18 @@ pub async fn execute_cooboploop_create_research_objective(
     };
     let priority = input.priority.unwrap_or(0.0).max(0.0);
     let topic = input.topic;
+    let trigger = match input.trigger.as_deref() {
+        None => ResearchTrigger::UnavailableInfo,
+        Some(name) => match ResearchTrigger::from_name(name) {
+            Some(parsed) => parsed,
+            None => {
+                return ToolOutput::error(format!(
+                    "Invalid trigger '{name}'; expected one of: {}",
+                    ResearchTrigger::ALL_NAMES.join(", ")
+                ));
+            }
+        },
+    };
     let expected_knowledge = format!("Research findings about {topic}");
     let mut manager = match research_manager.lock() {
         Ok(guard) => guard,
@@ -120,7 +134,7 @@ pub async fn execute_cooboploop_create_research_objective(
     };
     let id = manager.create_objective(
         topic.clone(),
-        ResearchTrigger::UnavailableInfo,
+        trigger,
         persistence_target,
         expected_knowledge,
     );

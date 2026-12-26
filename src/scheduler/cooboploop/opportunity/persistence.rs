@@ -205,6 +205,11 @@ impl OpportunityResultStore {
                     decision: IntakeDecision::Defer,
                     reason: reason.unwrap_or_default(),
                     compatibility: 1.0,
+                    // The intake audit table does not persist the evaluation
+                    // columns; restored rows fall back to zero (same pattern as
+                    // the other non-persisted fields above).
+                    probability_of_success: 0.0,
+                    learning_value: 0.0,
                     opportunity_id,
                 })
             })

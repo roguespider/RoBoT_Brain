@@ -14,6 +14,7 @@ This is the master gate test — must pass for release.
 
 import asyncio
 import sys
+import uuid
 from pathlib import Path
 
 import pytest
@@ -1379,18 +1380,48 @@ class TestCoObOpLoopMCP:
 
     @pytest.mark.asyncio
     async def test_cooboploop_update_goal_status(self, client):
-        # Enqueue a goal first
+        # Unique title per run: enqueue dedup-skips duplicate non-terminal
+        # titles, and the test DB persists across runs, so a fixed title
+        # would make this test depend on leftover state from earlier runs.
+        unique_title = f"update-status-{uuid.uuid4()}"
         g = await client.call_tool(
             "cooboploop_enqueue_goal",
-            {"title": "update status", "description": "test"},
+            {"title": unique_title, "description": "test"},
         )
         assert assert_success(g), f"enqueue_goal failed: {g}"
         gid = g["goal_id"]
-        result = await client.call_tool(
+        # New goals enter the lifecycle as Accepted (enqueue executor).
+        # Walk valid state-machine edges: Accepted -> Queued -> Active ->
+        # Verifying -> Completed; each step must succeed (Fix 18c wiring).
+        for new_status in ("Queued", "Active", "Verifying", "Completed"):
+            result = await client.call_tool(
+                "cooboploop_update_goal_status",
+                {"goal_id": gid, "new_status": new_status},
+            )
+            assert assert_success(result), f"update to {new_status} failed: {result}"
+        # Completed -> Queued is not a valid edge; the state machine must
+        # reject it rather than silently assigning the status.
+        rejected = await client.call_tool(
             "cooboploop_update_goal_status",
             {"goal_id": gid, "new_status": "Queued"},
         )
-        assert assert_success(result), f"update_goal_status failed: {result}"
+        assert not assert_success(rejected), f"invalid transition accepted: {rejected}"
+        # Auto-created goals (unknown id) start as Discovered; transitions
+        # from there must also be validated: Discovered -> Evaluating is a
+        # valid edge, Evaluating -> Queued is not.
+        fresh_id = f"auto-{uuid.uuid4()}"
+        created = await client.call_tool(
+            "cooboploop_update_goal_status",
+            {"goal_id": fresh_id, "new_status": "Evaluating"},
+        )
+        assert assert_success(created), f"auto-created transition failed: {created}"
+        rejected2 = await client.call_tool(
+            "cooboploop_update_goal_status",
+            {"goal_id": fresh_id, "new_status": "Queued"},
+        )
+        assert not assert_success(rejected2), (
+            f"invalid transition accepted: {rejected2}"
+        )
 
     @pytest.mark.asyncio
     async def test_cooboploop_evaluate_goal(self, client):

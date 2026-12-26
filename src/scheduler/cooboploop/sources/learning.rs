@@ -19,6 +19,11 @@ pub struct LearningObjectiveSource {
     pub world_model: Option<Arc<crate::knowledge::world_model::store::WorldModel>>,
     /// Optional reference to knowledge store for insufficient-understanding detection.
     pub knowledge_store: Option<Arc<crate::knowledge::KnowledgeStore>>,
+    /// Optional shared research manager (G6 / §11): when insufficient
+    /// understanding is detected, a TechnologyInvestigation research
+    /// objective is raised through this manager.
+    pub research_manager:
+        Option<Arc<std::sync::Mutex<crate::scheduler::cooboploop::research::ResearchManager>>>,
 }
 
 impl LearningObjectiveSource {
@@ -28,6 +33,7 @@ impl LearningObjectiveSource {
         Self {
             world_model: None,
             knowledge_store: None,
+            research_manager: None,
         }
     }
 
@@ -76,6 +82,12 @@ impl super::ObjectiveSourceProvider for LearningObjectiveSource {
         if let Some(ref kstore) = self.knowledge_store
             && let Some(insufficient) = Self::check_insufficient_understanding(kstore)
         {
+            // G6 (CoObOpLoop.md §11): insufficient understanding is a
+            // TechnologyInvestigation condition — raise a first-class
+            // research objective (stable topic dedupes across cycles).
+            if !insufficient.is_empty() {
+                self.create_technology_investigation_objective(&insufficient);
+            }
             goals.extend(insufficient);
         }
 
@@ -98,10 +110,43 @@ impl super::ObjectiveSourceProvider for LearningObjectiveSource {
     fn name(&self) -> &str {
         "learning"
     }
+
+    /// G6 (CoObOpLoop.md §11): retain the shared research manager so
+    /// discover() can raise TechnologyInvestigation research objectives.
+    fn set_research_manager(
+        &mut self,
+        manager: Option<
+            Arc<std::sync::Mutex<crate::scheduler::cooboploop::research::ResearchManager>>,
+        >,
+    ) {
+        self.research_manager = manager;
+    }
 }
 
 impl LearningObjectiveSource {
     // ---- helpers for discover() ----
+
+    /// G6 (CoObOpLoop.md §11 L433-442): raise a TechnologyInvestigation
+    /// research objective when insufficient-understanding detection fires.
+    /// No-op when no research manager is wired (e.g. handler-side registry).
+    fn create_technology_investigation_objective(&self, insufficient: &[AgentGoal]) {
+        let Some(manager) = self.research_manager.as_ref() else {
+            return;
+        };
+        let mut guard = match manager.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.create_objective(
+            "insufficient-understanding".to_string(),
+            crate::scheduler::cooboploop::research::ResearchTrigger::TechnologyInvestigation,
+            crate::scheduler::cooboploop::research::PersistenceTarget::Both,
+            format!(
+                "Investigate {} knowledge item(s) with repeated application failures and low confidence",
+                insufficient.len()
+            ),
+        );
+    }
 
     /// Check experience_records for repeated failures.
     /// Per CoObOpLoop.md §3.4: "I repeatedly fail when handling X."

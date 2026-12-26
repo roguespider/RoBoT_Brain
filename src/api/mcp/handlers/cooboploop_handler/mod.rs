@@ -6,6 +6,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::experience::coordinator::ExperienceCoordinator;
 use crate::scheduler::cooboploop::evaluation::PriorityPolicyRegistry;
 use crate::scheduler::cooboploop::queue::ObjectiveQueue;
 
@@ -14,6 +15,10 @@ mod dispatch;
 #[derive(Clone)]
 pub struct CooboploopToolsHandler {
     queue: Arc<Mutex<ObjectiveQueue>>,
+    /// App experience coordinator (shared ExperienceBus): manual terminal
+    /// goal transitions record through this canonical path (G17 / doc §15),
+    /// the same store the loop's record_experience stage feeds.
+    experience_coordinator: Arc<ExperienceCoordinator>,
     policy_registry: Arc<Mutex<PriorityPolicyRegistry>>,
     capability_registry: Arc<Mutex<crate::scheduler::cooboploop::capability::CapabilityRegistry>>,
     objective_source_registry:
@@ -36,6 +41,10 @@ pub struct CooboploopToolsHandler {
     /// Durable mission backing (Fix 13): survives restarts via loop_state.
     mission_store: crate::scheduler::cooboploop::mission::MissionStore,
     runtime_adapters: Arc<crate::scheduler::cooboploop::llm_provider::DefaultRuntimeAdapters>,
+    /// Shared human-action handler (G11 / doc §16 L621): ONE audit log
+    /// accumulated by every human MCP tool and read by get_loop_status; also
+    /// installed into the loop runner so the live cycle observes the same log.
+    human_handler: Arc<Mutex<crate::scheduler::cooboploop::human::HumanActionHandler>>,
 }
 
 impl CooboploopToolsHandler {
@@ -99,6 +108,23 @@ impl CooboploopToolsHandler {
                 context.database.as_ref().clone(),
             ),
         );
+        // Shared human-action handler (G11 / doc §16 L621): one instance owned
+        // by this handler and shared with the loop runner, so all human MCP
+        // tools append to the same audit log and get_loop_status reports real
+        // history instead of a throwaway handler.
+        let human_handler = Arc::new(Mutex::new(
+            crate::scheduler::cooboploop::human::HumanActionHandler::new(),
+        ));
+        {
+            let mut handler = match human_handler.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            // G12 (doc §16 L619): wire the app knowledge store — the same
+            // Arc<McpContext::knowledge> instance the knowledge MCP tools
+            // query — so ProvideKnowledge persists real knowledge items.
+            handler.set_knowledge_store(std::sync::Arc::clone(&context.knowledge));
+        }
         let capability_registry = crate::scheduler::cooboploop::init(&database_path);
         let capability_registry_arc = Arc::new(Mutex::new(capability_registry));
         // Initialize shared ObjectiveSourceRegistry (§3 / T-COO-40)
@@ -151,6 +177,11 @@ impl CooboploopToolsHandler {
         // Wire replaceable runtime adapters into the loop runner (Fix 16 / §22).
         // Swapping these adapters changes loop behavior without modifying loop code.
         loop_runner.set_runtime_adapters(std::sync::Arc::clone(&runtime_adapters));
+        // Wire the durable opportunity intake store into the loop runner
+        // (Fix 14 / CoObOpLoop.md §7 OBSERVE): observe_state counts the pending
+        // backlog from this shared store, so the per-cycle snapshot reflects the
+        // same opportunity state the get_pending_external_opportunities tool sees.
+        loop_runner.set_opportunity_store(std::sync::Arc::clone(&opportunity_store_arc));
         // Wire the skill executor for autonomous skill refinement (§32)
         let skill_executor = std::sync::Arc::clone(&context.skill_executor);
         loop_runner.set_skill_executor(skill_executor);
@@ -235,6 +266,11 @@ impl CooboploopToolsHandler {
         // running the continuous loop, otherwise all MCP tool calls will deadlock.
         // Solution: Use std::mem::take to extract the LoopRunner from the Mutex,
         // run the continuous loop with the extracted runner, then restore it.
+        // Share the human-action handler with the loop runner (G11) BEFORE
+        // start()/spawn: the background task extracts this runner via
+        // mem::take, so the shared handler must already be installed to reach
+        // the live loop instance.
+        loop_runner.set_human_handler(std::sync::Arc::clone(&human_handler));
         loop_runner.start();
         let loop_runner_arc = Arc::new(Mutex::new(loop_runner));
 
@@ -271,6 +307,17 @@ impl CooboploopToolsHandler {
             crate::scheduler::cooboploop::self_improvement::SelfImprovementPipeline::new(),
         ));
         {
+            let mut pipeline = match self_improvement_pipeline.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            // G15 (doc §22 L831): wire the replaceable LLM provider into the
+            // shared pipeline too. set_runtime_adapters already wired the
+            // runner's own pipeline; whichever instance the live loop ends up
+            // using, its GenerateProposal stage can call generate().
+            pipeline.set_llm_provider(std::sync::Arc::clone(&runtime_adapters.llm));
+        }
+        {
             let mut runner_guard = match loop_runner_arc.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
@@ -281,6 +328,7 @@ impl CooboploopToolsHandler {
         Ok(Self {
             hardware_registry: Arc::clone(&hardware_registry_arc),
             queue: shared_objective_queue,
+            experience_coordinator: std::sync::Arc::clone(&context.coordinator),
             policy_registry: Arc::new(Mutex::new(policy_reg)),
             capability_registry: Arc::clone(&capability_registry_arc),
             objective_source_registry,
@@ -296,6 +344,7 @@ impl CooboploopToolsHandler {
             mission: Arc::new(Mutex::new(persisted_mission)),
             mission_store,
             runtime_adapters,
+            human_handler,
         })
     }
 }

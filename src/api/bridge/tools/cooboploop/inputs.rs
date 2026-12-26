@@ -104,14 +104,20 @@ impl std::fmt::Debug for CooboploopRunSourceDiscoveryInput {
 }
 
 /// Tool: Evaluate a goal
+///
+/// G3b: `goal_id` selects an existing queued goal; when it is absent, the
+/// optional `source` samples an example goal from that source type so every
+/// source provider's `sample_goal` has a live production caller.
 #[derive(Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CooboploopEvaluateGoalInput {
-    pub goal_id: String,
+    pub goal_id: Option<String>,
+    pub source: Option<String>,
 }
 impl std::fmt::Debug for CooboploopEvaluateGoalInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CooboploopEvaluateGoalInput")
             .field("goal_id", &self.goal_id)
+            .field("source", &self.source)
             .finish()
     }
 }
@@ -265,6 +271,7 @@ pub struct CooboploopCreateResearchObjectiveInput {
     pub topic: String,
     pub priority: Option<f32>,
     pub persistence_target: Option<String>,
+    pub trigger: Option<String>,
 }
 impl std::fmt::Debug for CooboploopCreateResearchObjectiveInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -272,6 +279,7 @@ impl std::fmt::Debug for CooboploopCreateResearchObjectiveInput {
             .field("topic", &self.topic)
             .field("priority", &self.priority)
             .field("persistence_target", &self.persistence_target)
+            .field("trigger", &self.trigger)
             .finish()
     }
 }

@@ -50,6 +50,7 @@ pub fn check_unresolved_errors(conn: &rusqlite::Connection) -> Vec<AgentGoal> {
         let priority = if severity == "high" { 0.95 } else { 0.75 };
         goals.push(AgentGoal {
             id: format!("unresolved_error_{id}"),
+            probability_of_success: 0.0,
             title: format!("Unresolved error: {target}"),
             description: format!(
                 "Unresolved [{severity}] issue [{target}]: {description}\nDetected: {detected_at}"
@@ -123,6 +124,7 @@ pub fn check_degraded_performance(conn: &rusqlite::Connection) -> Vec<AgentGoal>
             let drop = previous_pct - current_pct;
             goals.push(AgentGoal {
                 id: "degraded_memory".to_string(),
+                probability_of_success: 0.0,
                 title: "Degraded memory availability detected".to_string(),
                 description: format!(
                     "Memory availability dropped {:.1}% -> {:.1}% (delta: {:.1}%).\n\
@@ -168,6 +170,7 @@ pub fn check_degraded_performance(conn: &rusqlite::Connection) -> Vec<AgentGoal>
             let drop = previous_stor_pct - current_stor_pct;
             goals.push(AgentGoal {
                 id: "degraded_storage".to_string(),
+                probability_of_success: 0.0,
                 title: "Degraded storage availability detected".to_string(),
                 description: format!(
                     "Storage available dropped {:.1}% -> {:.1}% (delta: {:.1}%).\n\
@@ -208,6 +211,7 @@ pub fn check_degraded_performance(conn: &rusqlite::Connection) -> Vec<AgentGoal>
     if current_thermal != previous_thermal && current_thermal.contains("high") {
         goals.push(AgentGoal {
             id: "degraded_thermal".to_string(),
+            probability_of_success: 0.0,
             title: "Degraded thermal state detected".to_string(),
             description: format!(
                 "Thermal state changed from '{previous_thermal}' to '{current_thermal}'.\n\
@@ -308,6 +312,7 @@ pub fn check_hardware_problems(conn: &rusqlite::Connection) -> Vec<AgentGoal> {
             };
             goals.push(AgentGoal {
                 id: format!("hardware_{id}"),
+                probability_of_success: 0.0,
                 title: format!("Hardware problem: {target}"),
                 description: format!(
                     "Hardware issue [{severity}]: {description}\nDetected: {detected_at}"
@@ -386,6 +391,7 @@ pub fn check_stale_components(conn: &rusqlite::Connection) -> Vec<AgentGoal> {
         };
         goals.push(AgentGoal {
             id: format!("stale_{id}_{count}"),
+            probability_of_success: 0.0,
             title: format!("Stale {stale_type} record from {recorded_at}"),
             description: format!(
                 "Stale {stale_type} record [id={id}] from {recorded_at}:\n\
@@ -415,6 +421,7 @@ pub fn check_stale_components(conn: &rusqlite::Connection) -> Vec<AgentGoal> {
     if count > 5 {
         goals.push(AgentGoal {
             id: "stale_components_aggregate".to_string(),
+            probability_of_success: 0.0,
             title: format!("{count} stale experience records need cleanup"),
             description: format!(
                 "Found {count} experience records older than 30 days.\n\
@@ -496,6 +503,7 @@ pub fn check_failed_experiments(conn: &rusqlite::Connection) -> Vec<AgentGoal> {
         }
         goals.push(AgentGoal {
             id: format!("failed_exp_{id}"),
+            probability_of_success: 0.0,
             title: format!("Failed experiment: goal {goal_id}"),
             description: format!(
                 "Post-task evaluation [id={id}] failed [{goal_id}]:\n\

@@ -30,6 +30,40 @@ pub enum ResearchTrigger {
     ExternalOpportunityKnowledgeGap,
 }
 
+impl ResearchTrigger {
+    /// All eight trigger variant names (§11 L433-442), in declaration order.
+    pub const ALL_NAMES: [&'static str; 8] = [
+        "UnavailableInfo",
+        "HighUncertainty",
+        "CapabilityGap",
+        "TechnologyInvestigation",
+        "HardwareUpgrade",
+        "MultipleSolutions",
+        "PreviousFailure",
+        "ExternalOpportunityKnowledgeGap",
+    ];
+
+    /// Parse a trigger name into a variant. Matching is case-insensitive and
+    /// ignores underscores, so "hardware_upgrade", "HardwareUpgrade" and
+    /// "HARDWAREUPGRADE" all resolve to the same variant. Returns None for
+    /// unknown names; the MCP cooboploop_create_research_objective tool uses
+    /// this to validate its optional `trigger` parameter (G6 / §11).
+    pub fn from_name(name: &str) -> Option<Self> {
+        let normalized = name.to_lowercase().replace('_', "");
+        match normalized.as_str() {
+            "unavailableinfo" => Some(Self::UnavailableInfo),
+            "highuncertainty" => Some(Self::HighUncertainty),
+            "capabilitygap" => Some(Self::CapabilityGap),
+            "technologyinvestigation" => Some(Self::TechnologyInvestigation),
+            "hardwareupgrade" => Some(Self::HardwareUpgrade),
+            "multiplesolutions" => Some(Self::MultipleSolutions),
+            "previousfailure" => Some(Self::PreviousFailure),
+            "externalopportunityknowledgegap" => Some(Self::ExternalOpportunityKnowledgeGap),
+            _ => None,
+        }
+    }
+}
+
 /// Persistence target for research results (§11 / T8.3).
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Debug)]
 pub enum PersistenceTarget {
@@ -226,7 +260,11 @@ impl ResearchManager {
         // The 9-tier cascade check runs inside the async task before the
         // pipeline is invoked. If any tier 1-8 can answer the query, research
         // is skipped and the pipeline is not called.
-        if let (Some(pipeline), Some(handle)) = (&self.research_pipeline, &self.tokio_handle) {
+        // Wired read path: get_research_pipeline is the accessor for the
+        // dispatch pipeline (its documented purpose: "clone the research
+        // pipeline for dispatch").
+        let pipeline = self.get_research_pipeline();
+        if let (Some(pipeline), Some(handle)) = (pipeline, &self.tokio_handle) {
             let pipeline_clone = pipeline.clone();
             let topic_clone = objective.topic.clone();
             let knowledge_store = self.knowledge_store.clone();

@@ -84,20 +84,35 @@ impl LoopRunner {
             );
             self.add_strategic_objective(planning_obj);
 
-            // Initialize strategic evaluations (Section 18.4)
-            self.strategic_learning_engine
-                .evaluate("default-maintenance", 0.8);
+            // §19 hierarchy (Mission -> Strategic Objectives -> Capabilities):
+            // each default strategic objective owns its capability domain
+            // (category label) as a related capability.
+            for (objective_id, capability_domain) in [
+                ("default-maintenance", "SystemReliability"),
+                ("default-memory", "MemoryRetrieval"),
+                ("default-tools", "ToolCapability"),
+                ("default-inference", "InferenceEfficiency"),
+                ("default-hardware", "HardwareUtilization"),
+                ("default-failure", "FailureReduction"),
+                ("default-research", "ResearchCapability"),
+                ("default-planning", "PlanningReliability"),
+            ] {
+                self.add_objective_capability(objective_id, capability_domain);
+            }
+
+            // Initialize strategic evaluations (Section 18.4). The runner-level
+            // evaluate_strategic_progress wrapper is the production path for
+            // engine evaluation.
+            self.evaluate_strategic_progress("default-maintenance", 0.8);
             self.strategic_learning_engine
                 .add_evaluation_success("default-maintenance", "System baseline established");
-            self.strategic_learning_engine
-                .evaluate("default-memory", 0.6);
+            self.evaluate_strategic_progress("default-memory", 0.6);
             self.strategic_learning_engine
                 .add_evaluation_recommendation(
                     "default-memory",
                     "Review memory consolidation patterns",
                 );
-            self.strategic_learning_engine
-                .evaluate("default-tools", 0.4);
+            self.evaluate_strategic_progress("default-tools", 0.4);
             self.strategic_learning_engine.add_evaluation_failure(
                 "default-tools",
                 "Some tools require additional configuration",
@@ -112,7 +127,10 @@ impl LoopRunner {
             self.add_strategic_feedback(feedback);
         }
         let active_objectives = self.strategic_learning_engine.active_objectives();
-        let pending_updates = self.strategic_learning_engine.pending_updates();
+        // Wired path: pending_strategic_updates is the LoopRunner API for the
+        // engine's pending-update set (§18.3), collected before feedback
+        // processing so this cycle's updates apply on the next cycle.
+        let pending_ids: Vec<String> = self.pending_strategic_updates();
         // Wire strategic objectives into the strategic registry
         if let Ok(mut reg_guard) = self.strategic_registry.lock() {
             for obj in active_objectives {
@@ -148,8 +166,7 @@ impl LoopRunner {
                 }
             }
         }
-        // Collect pending updates before processing feedback (borrow checker).
-        let pending_ids: Vec<String> = pending_updates.iter().map(|u| u.id.clone()).collect();
+
         // Process strategic feedback: update objectives and refine strategies (Section 18.5).
         let feedback_results = self.strategic_learning_engine.process_feedback();
         for result in &feedback_results {
@@ -171,9 +188,14 @@ impl LoopRunner {
             self.strategic_learning_engine.add_objective(obj.clone());
             tracing::debug!("Generated improvement objective: {}", obj.id);
         }
-        // Apply pending strategic updates
-        for id in pending_ids {
-            self.strategic_learning_engine.apply_update(&id);
+        // Apply pending strategic updates (§18.3). apply_update returns false
+        // when the update is no longer in the engine; such an update can never
+        // take effect, so it is marked failed instead of being dropped silently.
+        for id in &pending_ids {
+            if !self.strategic_learning_engine.apply_update(id) {
+                self.fail_strategic_update(id);
+                tracing::warn!("Strategic update could not be applied: {id}");
+            }
         }
     }
 

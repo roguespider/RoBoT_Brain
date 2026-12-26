@@ -60,6 +60,7 @@ pub async fn execute_cooboploop_run_opportunity_intake(
         Mutex<crate::scheduler::cooboploop::opportunity::OpportunityResultStore>,
     >,
     queue: &Arc<Mutex<crate::scheduler::cooboploop::queue::ObjectiveQueue>>,
+    research_manager: &Arc<Mutex<crate::scheduler::cooboploop::research::ResearchManager>>,
 ) -> ToolOutput {
     use crate::scheduler::cooboploop::opportunity::{OpportunityAdapter, OpportunityIntake};
     let source = input.source_url.trim();
@@ -145,6 +146,36 @@ pub async fn execute_cooboploop_run_opportunity_intake(
         results.push(intake.process(&opportunity, &registry, &current_goals));
     }
     drop(registry);
+    // G6 (ExternalOpportunityKnowledgeGap): opportunity intake produces or
+    // defers opportunities whose required capabilities have no recorded
+    // assessment — the §11 "knowledge gap about external opportunity" trigger
+    // genuinely occurs here. Create a research objective per such opportunity
+    // so the gap gets investigated. Topics are stable
+    // (opportunity-knowledge-gap:<id>) so the manager's dedupe prevents churn
+    // across re-intakes.
+    {
+        let mut research = match research_manager.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for result in &results {
+            if result.capability_comparison.unavailable.is_empty() {
+                continue;
+            }
+            let topic = format!("opportunity-knowledge-gap:{}", result.opportunity_id);
+            let expected_knowledge = format!(
+                "Knowledge required to assess unrecorded capabilities [{}] for external opportunity '{}'",
+                result.capability_comparison.unavailable.join(", "),
+                result.opportunity.title
+            );
+            research.create_objective(
+                topic,
+                crate::scheduler::cooboploop::research::ResearchTrigger::ExternalOpportunityKnowledgeGap,
+                crate::scheduler::cooboploop::research::PersistenceTarget::Both,
+                expected_knowledge,
+            );
+        }
+    }
     // Fix 17c: persist every intake result to opportunity_intake_results so
     // the pending (deferred) backlog survives restarts and reviewed decisions
     // stay auditable. Deferred results are stored with decision = NULL (the

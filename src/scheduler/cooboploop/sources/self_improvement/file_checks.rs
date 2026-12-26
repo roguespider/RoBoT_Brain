@@ -43,6 +43,7 @@ pub(super) fn check_testing() -> Vec<AgentGoal> {
         if count >= 2 {
             goals.push(AgentGoal {
                 id: format!("testing_recurring_{count}"),
+                probability_of_success: 0.0,
                 title: format!("Investigate recurring test failure pattern ({count} occurrences)"),
                 description: format!(
                     "Recurring test failure pattern detected ({count} times): {pattern}\nSelf-improvement analysis suggests the testing process or underlying code needs attention."
@@ -143,6 +144,7 @@ pub(super) fn check_software_architecture() -> Vec<AgentGoal> {
                         .map(|n| n.to_string_lossy())
                         .unwrap_or_else(|| "unknown".into())
                 ),
+                probability_of_success: 0.0,
                 title: format!(
                     "Refactor large file: {} ({} lines)",
                     file_name, line_count

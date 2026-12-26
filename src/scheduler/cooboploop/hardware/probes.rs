@@ -400,14 +400,30 @@ fn detect_connected_devices() -> Vec<String> {
         }
     }
 
-    if let Ok(hostname) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) {
+    if let Some(hostname) = env_with_fallback("COMPUTERNAME", "HOSTNAME") {
         devices.push(format!("Computer: {}", hostname));
     }
-    if let Ok(os) = std::env::var("OS").or_else(|_| std::env::var("USERNAME")) {
+    if let Some(os) = env_with_fallback("OS", "USERNAME") {
         devices.push(format!("User: {}", os));
     }
 
     devices
+}
+
+fn env_with_fallback(primary: &str, fallback: &str) -> Option<String> {
+    if let Ok(value) = std::env::var(primary) {
+        return Some(value);
+    }
+    if let Err(err) = std::env::var(primary) {
+        tracing::debug!("primary env var not set: {err}");
+    }
+    if let Ok(value) = std::env::var(fallback) {
+        return Some(value);
+    }
+    if let Err(err) = std::env::var(fallback) {
+        tracing::debug!("fallback env var not set: {err}");
+    }
+    None
 }
 
 fn detect_utilization() -> f32 {

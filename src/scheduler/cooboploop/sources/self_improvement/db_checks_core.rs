@@ -48,6 +48,7 @@ pub(super) fn check_reasoning_workflows(conn: &rusqlite::Connection) -> Vec<Agen
         };
         goals.push(AgentGoal {
             id: format!("reasoning_workflow_{id}"),
+            probability_of_success: 0.0,
             title: format!("Improve reasoning workflow: {topic}"),
             description: format!(
                 "Low-confidence learning update on topic \"{topic}\" (confidence: {confidence:.2}, recorded: {timestamp}).\nSelf-improvement analysis suggests the reasoning workflow used to learn this topic needs refinement."
@@ -124,6 +125,7 @@ pub(super) fn check_planning(conn: &rusqlite::Connection) -> Vec<AgentGoal> {
         let priority_boost = if status == "Failed" { 0.2 } else { 0.1 };
         goals.push(AgentGoal {
             id: format!("planning_{id}"),
+            probability_of_success: 0.0,
             title: format!("Improve planning: {title}"),
             description: format!(
                 "Goal \"{title}\" ended with status={status}, expected_value={expected_value:.2}, last evaluated: {last_evaluated}.\nSelf-improvement analysis suggests the planning approach for this goal needs refinement."
@@ -197,6 +199,7 @@ pub(super) fn check_tool_usage(conn: &rusqlite::Connection) -> Vec<AgentGoal> {
         if rate < 0.7 {
             goals.push(AgentGoal {
                 id: format!("tool_usage_{name}"),
+                probability_of_success: 0.0,
                 title: format!("Improve tool usage: {name}"),
                 description: format!(
                     "Capability \"{name}\" has low success rate ({:.1}% over {} executions, {} successful).\nSelf-improvement analysis suggests this tool-related capability needs optimization.",
@@ -270,6 +273,7 @@ pub(super) fn check_memory_retrieval(conn: &rusqlite::Connection) -> Vec<AgentGo
         };
         goals.push(AgentGoal {
             id: format!("memory_retrieval_{id}"),
+            probability_of_success: 0.0,
             title: format!("Improve memory retrieval: {objective}"),
             description: format!(
                 "Experience record (id={id}) for objective \"{objective}\" has low confidence ({confidence:.2}, recorded: {recorded_at}).\nSelf-improvement analysis suggests the memory retrieval or recording process needs improvement."
@@ -343,6 +347,7 @@ pub(super) fn check_memory_organization(conn: &rusqlite::Connection) -> Vec<Agen
         };
         goals.push(AgentGoal {
             id: format!("memory_org_{id}"),
+            probability_of_success: 0.0,
             title: format!("Organize orphaned knowledge: {label}"),
             description: format!(
                 "Knowledge node (id={id}, kind={kind}, confidence={confidence:.2}) has no relations in the knowledge graph. Last updated: {updated_at}.\nSelf-improvement analysis suggests this knowledge item should be connected or pruned."
@@ -425,6 +430,7 @@ pub(super) fn check_execution_reliability(conn: &rusqlite::Connection) -> Vec<Ag
         };
         goals.push(AgentGoal {
             id: format!("execution_reliability_{id}"),
+            probability_of_success: 0.0,
             title: format!(
                 "Improve execution reliability (efficiency: {efficiency_score:.2})"
             ),

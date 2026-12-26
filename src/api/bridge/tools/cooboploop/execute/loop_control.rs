@@ -152,6 +152,9 @@ pub async fn execute_cooboploop_get_loop_status(
     loop_runner: &std::sync::Arc<
         std::sync::Mutex<crate::scheduler::cooboploop::loop_runner_engine::LoopRunner>,
     >,
+    human_handler: &std::sync::Arc<
+        std::sync::Mutex<crate::scheduler::cooboploop::human::HumanActionHandler>,
+    >,
 ) -> ToolOutput {
     let runner = match loop_runner.lock() {
         Ok(guard) => guard,
@@ -168,11 +171,53 @@ pub async fn execute_cooboploop_get_loop_status(
     let cognitive_stage = format!("{:?}", runner.current_cognitive_stage());
     let summary = runner.cycle_summary();
     let events: &[String] = runner.learning_events();
-    // Wire human action handler: include audit summary in loop status
-    let human_summary =
-        crate::scheduler::cooboploop::human::HumanActionHandler::default().audit_summary();
-    let state_summary_str =
-        crate::scheduler::cooboploop::human::HumanActionHandler::default().state_summary();
+    // G11 (doc §16 L621): report the REAL audit/state summaries from the
+    // shared human-action handler instead of a throwaway default instance,
+    // so human tool calls accumulate observable history.
+    let human_summary = {
+        let handler = match human_handler.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        handler.audit_summary()
+    };
+    let state_summary_str = {
+        let handler = match human_handler.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        handler.state_summary()
+    };
+    // §14 Self-Improvement Boundary: surface the pipeline's last proposal so
+    // MCP clients can inspect what the improvement pipeline proposed.
+    let last_proposal = {
+        let pipeline = match runner.self_improvement_pipeline.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        pipeline.last_proposal().cloned()
+    };
+    // §15 Learning Feedback: reinforced/avoided strategies from the strategy
+    // tracker are observable through loop status (wired caller for
+    // get_strategy_refinements).
+    let (reinforced_strategies, avoided_strategies) = runner.get_strategy_refinements();
+    // Per-cycle environment snapshot (Fix 14 / CoObOpLoop.md §7 OBSERVE):
+    // Null until the first observe_state populates it.
+    let observation = match runner.observation_snapshot.as_ref() {
+        Some(obs) => serde_json::json!({
+            "queue_depth": obs.queue_depth,
+            "capability_count": obs.capability_count,
+            "experience_count": obs.experience_count,
+            "opportunity_count": obs.opportunity_count,
+            "cpu_cores": obs.cpu_cores,
+            "memory_total_mb": obs.memory_total_mb,
+            "gpu_present": obs.gpu_present,
+            "last_hardware_change_count": obs.last_hardware_change_count,
+            "strategic_objective_count": obs.strategic_objective_count,
+            "observed_at": obs.observed_at.to_rfc3339(),
+        }),
+        None => serde_json::Value::Null,
+    };
     ToolOutput::success(serde_json::json!({
         "status": status_str,
         "cycles_completed": cycles,
@@ -184,6 +229,12 @@ pub async fn execute_cooboploop_get_loop_status(
         "learning_events": events,
         "human_audit_summary": human_summary,
         "state_summary": state_summary_str,
+        "last_proposal": last_proposal,
+        "strategy_refinements": {
+            "reinforced": reinforced_strategies,
+            "avoided": avoided_strategies,
+        },
+        "observation": observation,
     }))
 }
 
@@ -337,17 +388,13 @@ pub async fn execute_cooboploop_run_post_task_evaluation(
                 guard.post_task_evaluation().clone()
             });
         let generated = evaluation.generate_objectives();
-        let mut enqueued = 0;
-        for goal in generated {
-            let mut q = match queue.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            if q.enqueue(&goal).is_ok() {
-                enqueued += 1;
-            }
-        }
-        enqueued
+        // Wired caller for ObjectiveQueue::enqueue_many: one lock for the
+        // whole batch instead of one lock per goal.
+        let mut q = match queue.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        q.enqueue_many(&generated)
     };
 
     // Build evaluation result with real data

@@ -127,29 +127,31 @@ impl SkillRegistry {
     /// Update skill mastery level directly (for autonomous skill refinement).
     pub async fn update_mastery(&self, skill_id: &str, mastery: f64) -> Result<()> {
         let mut skills = self.skills.write().await;
-        if let Some(skill) = skills.iter_mut().find(|s| s.id == skill_id) {
-            skill.mastery = mastery as f32;
-        }
+        apply_mastery_update(&mut skills, skill_id, mastery);
         Ok(())
     }
 
-    /// Sync version: update skill mastery without async context.
+    /// Sync version: update skill mastery without an async context.
     /// Used by `run_cycle()` which is a synchronous method.
     /// Per Architecture §32: skill mastery SHALL be updated based on
     /// successful vs. failed executions.
+    ///
+    /// `blocking_write()` panics on tokio runtime threads ("Cannot block the
+    /// current thread from within a runtime"), and `run_cycle` executes
+    /// inline on runtime threads when driven by MCP handlers. Detect the
+    /// ambient runtime: inside one, spawn the write as a task; outside one,
+    /// the blocking path is safe.
     pub fn update_mastery_sync(&self, skill_id: &str, mastery: f64) {
-        let mut skills = self.skills.blocking_write();
-        if let Some(skill) = skills.iter_mut().find(|s| s.id == skill_id) {
-            let old = skill.mastery;
-            skill.mastery = mastery as f32;
-            if (old - skill.mastery).abs() > 0.001 {
-                tracing::debug!(
-                    "Skill mastery updated: {} {:.4} -> {:.4}",
-                    skill_id,
-                    old,
-                    skill.mastery
-                );
-            }
+        let skills = Arc::clone(&self.skills);
+        let owned_skill_id = skill_id.to_string();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut guard = skills.write().await;
+                apply_mastery_update(&mut guard, &owned_skill_id, mastery);
+            });
+        } else {
+            let mut guard = skills.blocking_write();
+            apply_mastery_update(&mut guard, &owned_skill_id, mastery);
         }
     }
 
@@ -320,5 +322,23 @@ impl SkillRegistry {
 impl Default for SkillRegistry {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Apply a mastery update to the registry's skill list. Shared by the async
+/// `update_mastery` and sync `update_mastery_sync` entry points so the
+/// find/update/log logic lives in exactly one place.
+fn apply_mastery_update(skills: &mut [Skill], skill_id: &str, mastery: f64) {
+    if let Some(skill) = skills.iter_mut().find(|s| s.id == skill_id) {
+        let old = skill.mastery;
+        skill.mastery = mastery as f32;
+        if (old - skill.mastery).abs() > 0.001 {
+            tracing::debug!(
+                "Skill mastery updated: {} {:.4} -> {:.4}",
+                skill_id,
+                old,
+                skill.mastery
+            );
+        }
     }
 }

@@ -52,6 +52,7 @@ pub(super) fn check_hardware_utilization(conn: &rusqlite::Connection) -> Vec<Age
         if mem_used_pct < 0.1 {
             goals.push(AgentGoal {
                 id: format!("hw_mem_{}", new_snap.0),
+                probability_of_success: 0.0,
                 title: "Improve memory utilization".to_string(),
                 description: format!(
                     "Memory underutilized: {} MB total, only {:.1}% used (available: {} MB).\nSnapshot at {} vs previous at {}.\nSelf-improvement: consider running more background tasks to utilize available memory.",
@@ -88,6 +89,7 @@ pub(super) fn check_hardware_utilization(conn: &rusqlite::Connection) -> Vec<Age
         if sto_used_pct < 0.05 {
             goals.push(AgentGoal {
                 id: format!("hw_sto_{}", new_snap.0),
+                probability_of_success: 0.0,
                 title: "Improve storage utilization".to_string(),
                 description: format!(
                     "Storage underutilized: {:.1} GB total, only {:.1}% used.\nSnapshot at {} vs previous at {}.\nSelf-improvement: consider archiving old data or expanding work items.",
@@ -163,6 +165,7 @@ pub(super) fn check_inference_performance(conn: &rusqlite::Connection) -> Vec<Ag
         };
         goals.push(AgentGoal {
             id: format!("inference_perf_{id}"),
+            probability_of_success: 0.0,
             title: format!("Improve inference performance: {topic}"),
             description: format!(
                 "Inference-related learning update (id={id}) on topic \"{topic}\" has low confidence ({confidence:.2}, recorded: {timestamp}).\nSelf-improvement analysis suggests the inference pipeline needs optimization."
@@ -240,6 +243,7 @@ pub(super) fn check_resource_utilization(conn: &rusqlite::Connection) -> Vec<Age
         if mem_used_pct > 0.9 {
             goals.push(AgentGoal {
                 id: format!("resource_mem_{id}"),
+                probability_of_success: 0.0,
                 title: "Address high memory utilization".to_string(),
                 description: format!(
                     "Memory pressure detected: {mem_total} MB total, only {mem_avail} MB available ({mem_used_pct:.0}% used).\nSnapshot at {snap_at}. Thermal state: {thermal}.\nSelf-improvement: consider memory optimization, garbage collection, or workload redistribution."
@@ -271,6 +275,7 @@ pub(super) fn check_resource_utilization(conn: &rusqlite::Connection) -> Vec<Age
         if sto_used_pct > 0.9 {
             goals.push(AgentGoal {
                 id: format!("resource_sto_{id}"),
+                probability_of_success: 0.0,
                 title: "Address high storage utilization".to_string(),
                 description: format!(
                     "Storage pressure detected: {sto_total:.1} GB total, {sto_avail:.1} GB available ({sto_used_pct:.0}% used).\nSnapshot at {snap_at}.\nSelf-improvement: consider archiving old data, cleaning caches, or expanding storage."
@@ -297,6 +302,7 @@ pub(super) fn check_resource_utilization(conn: &rusqlite::Connection) -> Vec<Age
     if thermal.to_lowercase().contains("throttl") {
         goals.push(AgentGoal {
             id: format!("resource_thermal_{id}"),
+            probability_of_success: 0.0,
             title: "Address thermal throttling".to_string(),
             description: format!(
                 "CPU thermal throttling detected on {cpu_model} ({cpu_cores} cores).\nSnapshot at {snap_at}.\nSelf-improvement: reduce computational load, improve cooling, or distribute workloads."
@@ -372,6 +378,7 @@ pub(super) fn check_error_detection(conn: &rusqlite::Connection) -> Vec<AgentGoa
         };
         goals.push(AgentGoal {
             id: format!("error_detect_{target}"),
+            probability_of_success: 0.0,
             title: format!("Improve error detection for: {target}"),
             description: format!(
                 "Recurring inspection issue on target \"{target}\" ({cnt} occurrences, severity: {severity}). Issue IDs: {issue_ids}.\nSelf-improvement analysis suggests the error detection or resolution process for this target needs improvement."
@@ -456,6 +463,7 @@ pub(super) fn check_recovery_procedures(conn: &rusqlite::Connection) -> Vec<Agen
         };
         goals.push(AgentGoal {
             id: format!("recovery_{id}"),
+            probability_of_success: 0.0,
             title: format!("Improve recovery procedures (goal: {goal_id})"),
             description: format!(
                 "Task succeeded but encountered unexpected problems (id={id}, goal_id={goal_id}).\nUnexpected problems: {unexpected_problems}\nEfficiency: {efficiency_score:.2}, evaluated: {evaluated_at}.\nSelf-improvement analysis suggests recovery procedures need to be more robust."
@@ -502,6 +510,7 @@ pub(super) fn check_stale_knowledge(source: &super::SelfImprovementSource) -> Ve
         if days > 30 {
             goals.push(AgentGoal {
                 id: format!("stale_knowledge_{}", item.id),
+                probability_of_success: 0.0,
                 title: format!(
                     "Stale knowledge: '{}' ({} days old)",
                     item.statement[..item.statement.char_indices().take(60).map(|(i, _)| i).next().unwrap_or(60)]

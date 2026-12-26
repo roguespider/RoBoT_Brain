@@ -46,6 +46,7 @@ pub const COOBOPLOOP_REVIEW_OPPORTUNITY: &str = "cooboploop_review_opportunity";
 pub const COOBOPLOOP_MODIFY_PRIORITY: &str = "cooboploop_modify_priority";
 pub const COOBOPLOOP_INTERRUPT_EXECUTION: &str = "cooboploop_interrupt_execution";
 pub const COOBOPLOOP_SET_STRATEGIC_STATUS: &str = "cooboploop_set_strategic_status";
+pub const COOBOPLOOP_PROVIDE_KNOWLEDGE: &str = "cooboploop_provide_knowledge";
 
 pub fn all() -> Vec<crate::api::mcp::McpTool> {
     macro_rules! desc {
@@ -192,9 +193,12 @@ pub fn all() -> Vec<crate::api::mcp::McpTool> {
                     "goal_id": {
                         "type": "string",
                         "description": "ID of the goal to evaluate"
+                    },
+                    "source": {
+                        "type": "string",
+                        "description": "Objective source type (human, external, system, learning, self_improvement); samples an example goal from that source when goal_id is absent"
                     }
-                },
-                "required": ["goal_id"]
+                }
             }),
         },
         crate::api::mcp::McpTool {
@@ -350,6 +354,10 @@ pub fn all() -> Vec<crate::api::mcp::McpTool> {
                     "persistence_target": {
                         "type": "string",
                         "description": "Persistence target"
+                    },
+                    "trigger": {
+                        "type": "string",
+                        "description": "Research trigger condition (unavailable_info, capability_gap, previous_failure, high_uncertainty, technology_investigation, hardware_upgrade, multiple_solutions, external_opportunity_knowledge_gap); defaults to unavailable_info when absent"
                     }
                 },
                 "required": ["topic"]
@@ -624,6 +632,20 @@ pub fn all() -> Vec<crate::api::mcp::McpTool> {
                     }
                 },
                 "required": ["objective_id", "status"]
+            }),
+        },
+        crate::api::mcp::McpTool {
+            name: COOBOPLOOP_PROVIDE_KNOWLEDGE.to_string(),
+            description: desc!("Submit human-provided knowledge to the system (§16 L619)"),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "content": {
+                        "type": "string",
+                        "description": "Knowledge content to persist"
+                    }
+                },
+                "required": ["content"]
             }),
         },
     ]

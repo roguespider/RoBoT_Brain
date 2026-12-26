@@ -10,6 +10,7 @@ import asyncio
 import asyncio.subprocess
 import json
 import logging
+import os
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -18,12 +19,21 @@ logger = logging.getLogger(__name__)
 class RobotBrainClient:
     """MCP client using robot_brain's line-based JSON-RPC protocol."""
 
+    # Marker line the server emits (to stderr) once the stdio loop is live.
+    # On Windows, requests written to the stdin pipe before this point can be
+    # delayed until the next write arrives, so the client waits for the banner
+    # before sending the initialize request.
+    SERVER_READY_MARKER = "Server ready, listening on stdio"
+
     def __init__(self, server_path: Path):
         self.server_path = server_path
         self._process: asyncio.subprocess.Process | None = None
         self._request_id = 0
         self._workflow_retrieved = False
         self._memory_searched = False
+        self._stderr_task: asyncio.Task | None = None
+        self._stderr_ready: asyncio.Event | None = None
+        self._recent_stderr: list[str] = []
 
     @classmethod
     async def connect(cls, server_path: Path | None = None) -> "RobotBrainClient":
@@ -66,6 +76,17 @@ class RobotBrainClient:
             stderr=asyncio.subprocess.PIPE,
             limit=10 * 1024 * 1024,
         )
+        # Drain stderr continuously (prevents the stderr pipe buffer from
+        # filling and blocking the server) and wait for the ready banner.
+        self._stderr_ready = asyncio.Event()
+        self._stderr_task = asyncio.create_task(self._drain_stderr())
+        try:
+            await asyncio.wait_for(self._stderr_ready.wait(), timeout=90.0)
+        except TimeoutError:
+            tail = " | ".join(self._recent_stderr[-10:])
+            raise RuntimeError(
+                f"Server did not become ready within 90s. Last stderr: {tail}"
+            ) from None
         # Send initialize request (protocol version 2025-03-26, matching Rust client)
         await self._send(
             "initialize",
@@ -80,6 +101,38 @@ class RobotBrainClient:
         # Discard the initialize response
         await self._read_response_line()
 
+    async def _drain_stderr(self) -> None:
+        """Continuously read server stderr; sets the ready event on the banner."""
+        process = self._process
+        ready_event = self._stderr_ready
+        if process is None or ready_event is None:
+            return
+        stderr = process.stderr
+        if stderr is None:
+            return
+        # Opt-in full stderr capture for hang/crash diagnosis: set
+        # ROBOT_BRAIN_STDERR_TEE=<path> to tee every server stderr line
+        # to a file. Unset (default) keeps the in-memory 50-line tail only.
+        tee_path = os.environ.get("ROBOT_BRAIN_STDERR_TEE")
+        tee_file = open(tee_path, "a", encoding="utf-8") if tee_path else None
+        try:
+            while True:
+                line = await stderr.readline()
+                if not line:
+                    break
+                text = line.decode(errors="replace").rstrip("\n")
+                self._recent_stderr.append(text)
+                if len(self._recent_stderr) > 50:
+                    self._recent_stderr.pop(0)
+                if tee_file is not None:
+                    tee_file.write(text + "\n")
+                    tee_file.flush()
+                if self.SERVER_READY_MARKER in text:
+                    ready_event.set()
+        finally:
+            if tee_file is not None:
+                tee_file.close()
+
     async def stop(self) -> None:
         """Stop robot_brain subprocess."""
         if self._process and self._process.returncode is None:
@@ -88,6 +141,12 @@ class RobotBrainClient:
                 await asyncio.wait_for(self._process.wait(), timeout=5.0)
             except TimeoutError:
                 self._process.kill()
+        if self._stderr_task is not None:
+            self._stderr_task.cancel()
+            try:
+                await self._stderr_task
+            except (asyncio.CancelledError, TimeoutError):
+                logger.debug("stderr drain task stopped during client shutdown")
 
     async def get_workflow(self, purpose: str = "general") -> dict:
         """Call get_workflow (required before other tools)."""
@@ -171,9 +230,11 @@ class RobotBrainClient:
             line_str = line.decode().strip()
             if line_str and line_str.startswith("{") and "jsonrpc" in line_str:
                 return line_str
+        stderr_tail = " | ".join(self._recent_stderr[-10:])
         raise RuntimeError(
             f"No JSON-RPC response received within {timeout}s. "
-            f"Server may be hanging. Check robot_brain status."
+            f"Server may be hanging. Check robot_brain status. "
+            f"Server stderr tail: {stderr_tail}"
         )
 
     async def _call_tool_impl(

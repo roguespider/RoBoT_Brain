@@ -54,8 +54,13 @@ pub use strategic::{StrategicObjective, StrategicObjectiveRegistry};
 /// Seeds default capabilities and registers any built-in objective sources.
 pub fn init(database_path: &str) -> CapabilityRegistry {
     tracing::debug!("CoObOpLoop: initializing");
-    let mut registry =
-        CapabilityRegistry::open(database_path).unwrap_or_else(|_| CapabilityRegistry::new());
+    let mut registry = match CapabilityRegistry::open(database_path) {
+        Ok(reg) => reg,
+        Err(e) => {
+            tracing::warn!("Failed to open capability registry: {e}; using in-memory registry");
+            CapabilityRegistry::new()
+        }
+    };
     capability::seed_default_capabilities(&mut registry);
     tracing::debug!("CoObOpLoop: initialization complete");
     registry

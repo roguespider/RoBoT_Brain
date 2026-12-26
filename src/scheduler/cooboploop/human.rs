@@ -1,7 +1,9 @@
 // /src/CoObOpLoop/human.rs
 
+use std::sync::Arc;
+
 /// Human interaction management for the CoObOpLoop system (§16 / T-COO-47).
-/// All 9 action types produce real effects on the loop, queue, planner, or
+/// All 10 action types produce real effects on the loop, queue, planner, or
 /// strategic registry per architecture §16.
 /// Human action type (§16 / T11.1).
 // Variants carry the data needed to produce real effects on the loop,
@@ -30,6 +32,12 @@ pub enum HumanAction {
     AlterStrategicGoal {
         objective_id: String,
         new_status: String,
+    },
+    /// Record a human review decision on a pending external opportunity
+    /// (G11 / doc §16: human review of the intake backlog).
+    ReviewOpportunity {
+        opportunity_id: String,
+        approved: bool,
     },
     InspectReasoning,
     /// Request interruption of the current execution.
@@ -64,6 +72,12 @@ impl std::fmt::Display for HumanAction {
             } => {
                 write!(formatter, "AlterStrategicGoal({objective_id}={new_status})")
             }
+            Self::ReviewOpportunity {
+                opportunity_id,
+                approved,
+            } => {
+                write!(formatter, "ReviewOpportunity({opportunity_id}={approved})")
+            }
             Self::InspectReasoning => formatter.write_str("InspectReasoning"),
             Self::InterruptExecution { reason } => {
                 write!(formatter, "InterruptExecution({reason})")
@@ -80,6 +94,11 @@ pub struct HumanActionHandler {
     pub autonomous_enabled: bool,
     pub last_action: Option<HumanAction>,
     pub audit_log: Vec<AuditEntry>,
+    /// App knowledge store backing the ProvideKnowledge action (G12 / doc
+    /// §16 L619 "provide knowledge"). When wired, provided content is
+    /// persisted as a real KnowledgeItem; when absent, the action still
+    /// records an audit entry and reports the byte count honestly.
+    knowledge_store: Option<Arc<crate::knowledge::KnowledgeStore>>,
 }
 
 /// Audit log entry (§16 / T11.3).
@@ -97,7 +116,16 @@ impl HumanActionHandler {
             autonomous_enabled: false,
             last_action: None,
             audit_log: Vec::new(),
+            knowledge_store: None,
         }
+    }
+
+    /// Wire the app's shared knowledge store so the ProvideKnowledge action
+    /// persists real knowledge items (G12 / doc §16 L619). Called once from
+    /// the MCP handler constructor with the same Arc<McpContext::knowledge>
+    /// instance the knowledge MCP tools query.
+    pub fn set_knowledge_store(&mut self, store: Arc<crate::knowledge::KnowledgeStore>) {
+        self.knowledge_store = Some(store);
     }
 
     pub fn set_autonomous(&mut self, enabled: bool) {
@@ -213,10 +241,32 @@ impl HumanActionHandler {
                 format!("proposal_rejected_and_recorded: {proposal_id}")
             }
             HumanAction::ProvideKnowledge { content } => {
-                if !content.is_empty() {
-                    format!("knowledge_submitted_and_recorded: {} bytes", content.len())
-                } else {
+                if content.is_empty() {
                     "knowledge_submission_failed: empty content".to_string()
+                } else {
+                    let content_len = content.len();
+                    match self.knowledge_store.as_ref() {
+                        Some(store) => {
+                            // G12: real effect — persist the provided content
+                            // to the app knowledge store so it is retrievable
+                            // via the query_knowledge MCP tool.
+                            let item = crate::knowledge::KnowledgeItem::new(
+                                String::new(),
+                                crate::knowledge::types::KnowledgeType::Custom(
+                                    "human_provided".to_string(),
+                                ),
+                                content,
+                                0.5,
+                                crate::knowledge::types::KnowledgeSource::User,
+                                vec!["human_provided".to_string()],
+                            );
+                            let id = store.add(item);
+                            format!(
+                                "knowledge_submitted_and_recorded: {content_len} bytes (knowledge_id={id})"
+                            )
+                        }
+                        None => format!("knowledge_submitted_and_recorded: {content_len} bytes"),
+                    }
                 }
             }
             HumanAction::AlterStrategicGoal {
@@ -250,6 +300,12 @@ impl HumanActionHandler {
                 } else {
                     "strategic_goal_change_requested_no_registry".to_string()
                 }
+            }
+            HumanAction::ReviewOpportunity {
+                opportunity_id,
+                approved,
+            } => {
+                format!("opportunity_review_recorded: {opportunity_id} approved={approved}")
             }
             HumanAction::InspectReasoning => {
                 format!(

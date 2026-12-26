@@ -168,7 +168,10 @@ impl IdleState {
         self.reevaluation_interval_secs
     }
 
-    /// Update interval and return the new value (wired usage).
+    /// Update the reevaluation interval and return the effective value.
+    /// Wired: the cooboploop_configure_idle_reevaluation_interval executor
+    /// (execute/idle_research.rs) uses this as the single write+read path
+    /// for the interval the idle state actually compares against.
     pub fn update_interval(&mut self, seconds: u64) -> u64 {
         self.set_interval(seconds);
         self.get_interval()

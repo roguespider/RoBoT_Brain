@@ -62,6 +62,15 @@ pub struct IntakeResult {
     /// fraction of the opportunity's required capabilities already pursued by
     /// non-terminal queued goals. 1.0 = nothing to conflict with.
     pub compatibility: f32,
+    /// Probability of successful completion (CoObOpLoop.md §3.2 SHOULD-list):
+    /// monotonic blend of the assessed risk score and capability readiness
+    /// computed during intake (see OpportunityIntake::probability_of_success).
+    pub probability_of_success: f32,
+    /// Learning value (CoObOpLoop.md §3.2 SHOULD-list): derived from the
+    /// opportunity's genuine learning signals — capability-gap fraction,
+    /// uncertainty fraction, and novelty against current objectives (see
+    /// OpportunityIntake::learning_value). Never a hardcoded constant.
+    pub learning_value: f32,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

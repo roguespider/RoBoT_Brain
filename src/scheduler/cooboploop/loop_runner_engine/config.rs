@@ -9,8 +9,6 @@ pub struct LoopRunnerConfig {
     pub max_cycles: Option<u32>,
     pub autonomous_operation_enabled: bool,
     pub phase: String,
-    pub task_completion_count: u32,
-    pub cognitive_completion_count: u32,
     pub mission: String,
 }
 
@@ -22,8 +20,6 @@ impl Default for LoopRunnerConfig {
             max_cycles: None,
             autonomous_operation_enabled: false,
             phase: String::new(),
-            task_completion_count: 0,
-            cognitive_completion_count: 0,
             mission: String::new(),
         }
     }
@@ -43,11 +39,16 @@ impl LoopRunnerConfig {
         if let Some(max) = self.max_cycles {
             runner.set_max_cycles(max);
         }
+        // Report the LIVE counters owned by the runner and its objective
+        // queue (doc §21): task completion is counted by the queue's
+        // transition() state machine, cognitive completion by the runner's
+        // verify stage. The config no longer carries orphaned copies that
+        // could only ever log zero.
         tracing::debug!(
-            "Config applied: phase={}, task_completion={}, cognitive_completion={}",
+            "Config applied: phase={}, task_completions={}, cognitive_completions={}",
             self.phase,
-            self.task_completion_count,
-            self.cognitive_completion_count
+            runner.queue_guard().terminal_transition_count,
+            runner.cognitive_completion_count
         );
     }
 }

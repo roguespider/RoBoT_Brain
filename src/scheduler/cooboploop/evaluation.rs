@@ -200,6 +200,10 @@ pub struct GoalEvaluator {
         Option<std::sync::Arc<std::sync::Mutex<super::capability::CapabilityRegistry>>>,
     strategic_registry:
         Option<std::sync::Arc<std::sync::Mutex<super::strategic::StrategicObjectiveRegistry>>>,
+    /// Live queue statistics (backlog depth, in-flight Active count) wired at
+    /// selection time; drives the §5 Current Workload factor in
+    /// compute_priority. None keeps the factor neutral (1.0).
+    queue_stats: Option<(usize, usize)>,
 }
 
 impl GoalEvaluator {
@@ -215,6 +219,7 @@ impl GoalEvaluator {
             mission: "Mission".to_string(),
             capability_registry: Some(std::sync::Arc::new(std::sync::Mutex::new(reg))),
             strategic_registry: None,
+            queue_stats: None,
         }
     }
 
@@ -232,6 +237,12 @@ impl GoalEvaluator {
         registry: std::sync::Arc<std::sync::Mutex<super::strategic::StrategicObjectiveRegistry>>,
     ) {
         self.strategic_registry = Some(registry);
+    }
+
+    /// Wire live queue statistics (backlog depth + in-flight Active goals) so
+    /// compute_priority applies the §5 Current Workload evaluation factor.
+    pub fn set_queue_stats(&mut self, depth: usize, active_count: usize) {
+        self.queue_stats = Some((depth, active_count));
     }
 
     /// Get the current policy.
@@ -308,25 +319,14 @@ impl GoalEvaluator {
         (risk_factor * 0.5 + capability_factor * 0.5).clamp(0.01, 1.0)
     }
 
-    /// Compute priority for a goal using the formula from §A.2.
-    pub fn compute_priority(&self, goal: &AgentGoal) -> f32 {
-        let value = goal.expected_value;
-        let prob_success = self.success_probability(goal);
-        let learning_value = goal.learning_value;
-
-        // Urgency: incorporate deadline from evaluation state first, then goal
-        let urgency = if let Some(deadline) = self.deadline {
-            let hours = (deadline - chrono::Utc::now()).num_seconds() as f32 / 3600.0;
-            1.0 + (0.0_f32).max(hours).recip()
-        } else if let Some(deadline) = goal.deadline {
-            let hours = (deadline - chrono::Utc::now()).num_seconds() as f32 / 3600.0;
-            1.0 + (0.0_f32).max(hours).recip()
-        } else {
-            1.0
-        };
-
-        // Check capability requirements — wire compare_capabilities() (§6 / T-COO-42)
-        let cap_req = if let Some(ref registry_arc) = self.capability_registry {
+    /// Classify the capability requirement of a goal (§6 / T-COO-42) using
+    /// the capability registry when wired: Insufficient when the registry
+    /// reports insufficient or unavailable capabilities, Uncertain when any
+    /// comparison is uncertain, Sufficient when capabilities are sufficient.
+    /// Without a registry, falls back to a documented heuristic (risk /
+    /// expected value / source) for backward compatibility.
+    pub fn capability_requirement(&self, goal: &AgentGoal) -> CapabilityRequirement {
+        if let Some(ref registry_arc) = self.capability_registry {
             if let Ok(registry) = registry_arc.lock() {
                 let required_ids: Vec<super::capability::CapabilityId> = goal
                     .required_capabilities
@@ -359,7 +359,28 @@ impl GoalEvaluator {
             } else {
                 CapabilityRequirement::Sufficient
             }
+        }
+    }
+
+    /// Compute priority for a goal using the formula from §A.2.
+    pub fn compute_priority(&self, goal: &AgentGoal) -> f32 {
+        let value = goal.expected_value;
+        let prob_success = self.success_probability(goal);
+        let learning_value = goal.learning_value;
+
+        // Urgency: incorporate deadline from evaluation state first, then goal
+        let urgency = if let Some(deadline) = self.deadline {
+            let hours = (deadline - chrono::Utc::now()).num_seconds() as f32 / 3600.0;
+            1.0 + (0.0_f32).max(hours).recip()
+        } else if let Some(deadline) = goal.deadline {
+            let hours = (deadline - chrono::Utc::now()).num_seconds() as f32 / 3600.0;
+            1.0 + (0.0_f32).max(hours).recip()
+        } else {
+            1.0
         };
+
+        // Check capability requirements — wire compare_capabilities() (§6 / T-COO-42)
+        let cap_req = self.capability_requirement(goal);
         let blocking = cap_req.is_blocking();
         // Adjust cost based on capability blocking status (§5 / T-COO-42)
         let cost_multiplier = if blocking { 2.0 } else { 1.0 };
@@ -452,9 +473,20 @@ impl GoalEvaluator {
             (self.resource_cost.total() + self.time_cost) * cost_multiplier
         };
 
-        // §5 / T-COO-42: include current workload factor (queue depth) in evaluation
-        // workload tracked separately; default neutral
-        let workload_factor = 1.0;
+        // §5 Current Workload: live queue pressure (backlog depth plus
+        // in-flight Active goals, which compete for the same execution
+        // capacity) acts as backpressure on new selections. Monotonic
+        // non-increasing in load, bounded to [0.1, 1.0] — the same 0.1
+        // floor the cost denominator uses; the floor is reached at ~90
+        // units of load (1 / (1 + 90/10) = 0.1). Neutral 1.0 when the
+        // caller has not wired live queue stats.
+        let workload_factor = match self.queue_stats {
+            Some((depth, active_count)) => {
+                let load = (depth + active_count) as f32;
+                (1.0 / (1.0 + load / 10.0)).max(0.1)
+            }
+            None => 1.0,
+        };
         let raw = value
             * urgency
             * prob_success

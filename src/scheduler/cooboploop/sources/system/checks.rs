@@ -18,6 +18,7 @@ pub fn discover() -> Vec<AgentGoal> {
     {
         goals.push(AgentGoal {
             id: uuid::Uuid::new_v4().to_string(),
+            probability_of_success: 0.0,
             title: "Failed tests detected in test suite".to_string(),
             description: format!(
                 "Test suite has failures: {}",
@@ -65,6 +66,7 @@ pub fn discover() -> Vec<AgentGoal> {
                         .unwrap_or("Unknown error");
                     goals.push(AgentGoal {
                         id: uuid::Uuid::new_v4().to_string(),
+                        probability_of_success: 0.0,
                         title: format!(
                             "Compilation error detected: {}",
                             &message[..message.len().min(80)]

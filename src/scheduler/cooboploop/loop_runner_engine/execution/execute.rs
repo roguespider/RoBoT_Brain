@@ -1,7 +1,7 @@
 //! Execution logic for the CoObOpLoop.
 
 use crate::scheduler::cooboploop::loop_runner_engine::{LoopRunner, LoopStage};
-use crate::scheduler::cooboploop::queue::{AgentGoal, GoalStatus};
+use crate::scheduler::cooboploop::queue::AgentGoal;
 
 /// Execute the selected objective through its lifecycle.
 /// Updates capability levels based on execution outcomes per CoObOpLoop.md §6.
@@ -10,42 +10,11 @@ pub fn execute(runner: &mut LoopRunner) {
 
     if let Some(ref goal) = runner.selected_goal {
         // Activate the goal per the A.1 state machine before the outcome is
-        // computed: Evaluating -> Accepted -> Queued -> Active, or
-        // Queued -> Active when the goal was already queued (e.g. enqueued
-        // by a tool or unblocked).
-        let current_status = match runner.queue_guard().get(&goal.id) {
-            Some(goal_record) => goal_record.status,
-            None => {
-                tracing::warn!(
-                    "execute: selected goal '{}' not found in queue; skipping execution",
-                    goal.id
-                );
-                return;
-            }
-        };
-        let activation: Result<(), String> = match current_status {
-            GoalStatus::Evaluating => runner
-                .queue_guard()
-                .transition(&goal.id, GoalStatus::Accepted)
-                .and_then(|()| {
-                    runner
-                        .queue_guard()
-                        .transition(&goal.id, GoalStatus::Queued)
-                })
-                .and_then(|()| {
-                    runner
-                        .queue_guard()
-                        .transition(&goal.id, GoalStatus::Active)
-                }),
-            GoalStatus::Queued => runner
-                .queue_guard()
-                .transition(&goal.id, GoalStatus::Active),
-            other => Err(format!(
-                "goal '{}' is in state {:?} and cannot be activated for execution",
-                goal.id, other
-            )),
-        };
-        if let Err(e) = activation {
+        // computed. The whole activation chain runs under ONE mutex acquisition
+        // (ObjectiveQueue::activate_for_execution); chaining queue_guard()
+        // calls inside closures would re-lock the non-reentrant mutex from the
+        // owning thread and self-deadlock the loop.
+        if let Err(e) = runner.queue_guard().activate_for_execution(&goal.id) {
             tracing::warn!("execute: failed to activate goal '{}': {e}", goal.id);
             return;
         }

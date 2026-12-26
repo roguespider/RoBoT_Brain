@@ -54,7 +54,12 @@ impl LoopRunner {
                 _ => IdlePhase::Active,
             };
             self.idle_state.seconds_since_activity = self.heartbeat_secs.load(Ordering::SeqCst);
-            self.idle_state.objectives_processed = self.task_completion_count;
+            // Bind first: the queue guard must be dropped before the
+            // assignment mutably borrows self.idle_state.
+            // G13 (doc §21): objectives_processed reflects real terminal task
+            // transitions (the queue-owned counter), not raw cognitive cycles.
+            let terminal_transitions = self.queue_guard().terminal_transition_count;
+            self.idle_state.objectives_processed = terminal_transitions;
             // Bind first: the queue guard must be dropped before the
             // assignment mutably borrows self.idle_state.
             let queue_empty = self.queue_guard().goals.is_empty();
@@ -227,6 +232,17 @@ impl LoopRunner {
                 tracing::debug!("Q7 answered: {created_work} new objective(s) created");
             }
         }
+        // G5 (§8 durability / §13 "recurring failures"): key the evaluation by
+        // the goal under evaluation and persist it to the
+        // post_task_evaluations table so the recurring-failure readers
+        // (check_repeated_human_intervention, check_failed_experiments,
+        // check_execution_reliability, check_recovery_procedures) query real
+        // rows instead of always reading an empty table.
+        self.post_task_evaluation
+            .set_evaluated_goal_id(self.selected_goal.as_ref().map(|g| g.id.clone()));
+        if let Err(e) = self.persist_post_task_evaluation() {
+            tracing::warn!("Failed to persist post-task evaluation: {e}");
+        }
         // Wire self-improvement pipeline into cycle (Section 14 / Section 26.22):
         if let Ok(mut pipeline_guard) = self.self_improvement_pipeline.lock() {
             tracing::debug!("Pipeline stage: {:?}", pipeline_guard.current_stage());
@@ -236,10 +252,21 @@ impl LoopRunner {
                 match pipeline_guard.run() {
                     Ok(proposal) => {
                         tracing::info!("Self-improvement proposal generated: {}", proposal.title);
+                        // G15 (doc §22 L831): surface the replaceable LLM
+                        // provider's reflection on the proposal on the enqueued
+                        // improvement goal, so swapping the provider changes
+                        // observable queue state.
+                        tracing::info!(
+                            "Self-improvement LLM reflection: {}",
+                            proposal.llm_reflection
+                        );
                         let objective = AgentGoal {
                             id: format!("improvement_{}", uuid::Uuid::new_v4()),
                             title: proposal.title.clone(),
-                            description: proposal.description.clone(),
+                            description: format!(
+                                "{} | LLM reflection: {}",
+                                proposal.description, proposal.llm_reflection
+                            ),
                             status: GoalStatus::Discovered,
                             priority: 0.8,
                             source: ObjectiveSource::ImprovementTarget,
@@ -315,6 +342,11 @@ impl LoopRunner {
         }
         // Run autonomous maintenance tasks (Architecture Chapter 23):
         if let Ok(mut scheduler) = self.maintenance_scheduler.lock() {
+            // Honest idle phase while maintenance runs (§10): the Maintenance
+            // variant participates in should_wait()/periodic_reevaluation();
+            // evaluate_current_state re-sets the phase from the real 6-input
+            // conjunction later in this same cycle.
+            self.idle_state.phase = IdlePhase::Maintenance;
             if let Ok(db) = crate::database::sqlite::SqliteDatabase::initialize() {
                 match scheduler.run_maintenance(&db) {
                     Ok(results) => {
@@ -365,6 +397,14 @@ impl LoopRunner {
                     if let Err(e) = guard.update(&profile) {
                         tracing::warn!("Failed to persist hardware profile: {e}");
                     }
+                    // G7 (§12 stages 4-5): record the runtime-tier selection
+                    // decision on the shared registry so it is persisted and
+                    // observable via cooboploop_get_hardware_profile instead
+                    // of living only in trace logs.
+                    let tier =
+                        crate::scheduler::cooboploop::hardware::derive_runtime_tier(&profile);
+                    guard.set_runtime_tier(tier);
+                    tracing::info!(target: "runtime_selection", "Runtime tier selected: {tier}");
                 }
                 let mut hw_guard = match self.capability_registry.lock() {
                     Ok(g) => g,
@@ -428,6 +468,27 @@ impl LoopRunner {
                     } else {
                         tracing::info!("Hardware_adaptation objective enqueued");
                     }
+                    // G6 (HardwareUpgrade): the hardware profile indicates
+                    // inadequacy (§11 L433-442) — raise the research objective
+                    // alongside the adaptation goal. The topic is stable
+                    // (hardware-upgrade-requirements) so the manager's dedupe
+                    // prevents churn across cycles.
+                    {
+                        let mut research = match self.research_manager.lock() {
+                            Ok(guard) => guard,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        let expected_knowledge = format!(
+                            "Hardware requirements research: current profile provides {0} CPU cores and {1}MB available memory, below the loop's minimum (4 cores, 2048MB)",
+                            profile.cpu_cores, profile.memory_available_mb
+                        );
+                        research.create_objective(
+                            "hardware-upgrade-requirements".to_string(),
+                            crate::scheduler::cooboploop::research::ResearchTrigger::HardwareUpgrade,
+                            crate::scheduler::cooboploop::research::PersistenceTarget::Both,
+                            expected_knowledge,
+                        );
+                    }
                 }
             }
         } else {
@@ -435,7 +496,13 @@ impl LoopRunner {
         }
         // Wire software inspection into cycle (Section 13):
         if let Ok(mut inspector) = self.inspector.lock() {
-            let issues = inspector.scan();
+            // G9: pass the live queue so unused-resource detection runs every
+            // cycle. The guard is scoped so it is released before the enqueue
+            // loop below re-locks the queue.
+            let issues = {
+                let queue = self.queue_guard();
+                inspector.scan(Some(&queue))
+            };
             if !issues.is_empty() {
                 tracing::debug!("Inspection found {} issues", issues.len());
                 let objectives = Inspector::issues_to_objectives(&issues);
@@ -500,8 +567,16 @@ impl LoopRunner {
                 }
             }
         }
-        // Check human handler state during the cycle (Architecture Chapter 6)
-        let audit = self.human_handler.audit_summary();
+        // Check human handler state during the cycle (Architecture Chapter 6).
+        // G11: the handler is shared (Arc<Mutex<>>) with the MCP human tools,
+        // so the audit log read here is the real accumulated history.
+        let audit = {
+            let handler = match self.human_handler.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            handler.audit_summary()
+        };
         tracing::debug!("Human handler audit: {audit}");
         self.event_tracer.log("Cycle completed");
         self.event_tracer.log_learning_cycle("Cycle reflection");
@@ -573,7 +648,62 @@ impl LoopRunner {
             );
         }
         self.cycle_count = self.cycle_count.saturating_add(1);
-        self.task_completion_count = self.task_completion_count.saturating_add(1);
+        // G13 (doc §21): task completion is counted by the queue's transition()
+        // state machine (real Completed/Failed terminal transitions), not per
+        // cognitive cycle — so the loop path and the MCP path share one counter.
+        Ok(())
+    }
+
+    /// Persist the current post-task evaluation to the post_task_evaluations
+    /// table (G5 / §8 durability, §13 "recurring failures"). Uses the same
+    /// database path resolution as the recurring-failure readers
+    /// (sources::helpers::resolve_db_path), so those readers observe these
+    /// rows. Text columns are written as empty strings rather than NULL
+    /// because the readers deserialize them with row.get::<String>, which
+    /// fails on NULL.
+    fn persist_post_task_evaluation(&self) -> Result<(), String> {
+        let db_path = crate::scheduler::cooboploop::sources::helpers::resolve_db_path();
+        let conn = rusqlite::Connection::open(&db_path)
+            .map_err(|e| format!("Failed to open database for post-task evaluation: {e}"))?;
+        let serialize_list = |values: &[String]| -> String {
+            serde_json::to_string(values).unwrap_or_else(|error| {
+                tracing::warn!("Failed to serialize string list for persistence: {error}");
+                "[]".to_string()
+            })
+        };
+        conn.execute(
+            "INSERT OR REPLACE INTO post_task_evaluations (
+                goal_id, did_succeed, verification_confirmed, unexpected_problems,
+                knowledge_gaps, new_bugs, capability_limitation, created_work,
+                efficiency_score, future_planning_adjustment, improvement_opportunity
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            rusqlite::params![
+                self.post_task_evaluation
+                    .evaluated_goal_id
+                    .as_deref()
+                    .unwrap_or(""),
+                i64::from(self.post_task_evaluation.did_succeed),
+                i64::from(self.post_task_evaluation.verification_confirmed),
+                serialize_list(&self.post_task_evaluation.unexpected_problems),
+                serialize_list(&self.post_task_evaluation.knowledge_gaps),
+                serialize_list(&self.post_task_evaluation.new_bugs),
+                self.post_task_evaluation
+                    .capability_limitation
+                    .as_deref()
+                    .unwrap_or(""),
+                serialize_list(&self.post_task_evaluation.created_work),
+                f64::from(self.post_task_evaluation.efficiency_score),
+                self.post_task_evaluation
+                    .future_planning_adjustment
+                    .as_deref()
+                    .unwrap_or(""),
+                self.post_task_evaluation
+                    .improvement_opportunity
+                    .as_deref()
+                    .unwrap_or(""),
+            ],
+        )
+        .map_err(|e| format!("Failed to insert post-task evaluation row: {e}"))?;
         Ok(())
     }
 }

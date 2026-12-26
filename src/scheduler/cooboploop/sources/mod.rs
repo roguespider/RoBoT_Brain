@@ -21,7 +21,7 @@ pub use types::{
 };
 
 mod external;
-mod helpers;
+pub mod helpers;
 mod human;
 mod learning;
 mod registry;
@@ -66,5 +66,62 @@ pub trait ObjectiveSourceProvider: Send + Sync {
             objective_queue_shared = objective_queue.is_some(),
             "Objective source shared-reference injection"
         );
+    }
+
+    /// Wire the shared research manager consulted when a provider detects a
+    /// research-worthy condition (G6 / CoObOpLoop.md §11: RoBoT MAY create
+    /// research objectives when specific conditions occur). Providers without
+    /// research needs keep the default no-op; the default logs the injection
+    /// so the call site stays observable.
+    fn set_research_manager(
+        &mut self,
+        manager: Option<
+            std::sync::Arc<
+                std::sync::Mutex<crate::scheduler::cooboploop::research::ResearchManager>,
+            >,
+        >,
+    ) {
+        tracing::trace!(
+            provider = self.name(),
+            research_manager_shared = manager.is_some(),
+            "Objective source research-manager injection"
+        );
+    }
+}
+
+/// Sample an example objective goal from the named source type.
+///
+/// G3b wiring: every source provider exposes `sample_goal`, but only the
+/// Human variant had a live caller. This dispatcher gives all five providers'
+/// `sample_goal` functions a real production path: the
+/// `cooboploop_evaluate_goal` tool accepts an optional `source` parameter, and
+/// when no `goal_id` is supplied the tool samples a representative goal from
+/// the named source type and evaluates it. Source names are matched
+/// case-insensitively; spaces and dashes normalize to underscores (the same
+/// convention as `InspectionTarget::from_str`). Returns `None` for an unknown
+/// source name so the caller reports the valid set instead of guessing.
+pub fn sample_goal(source: &str, title: &str) -> Option<AgentGoal> {
+    let normalized = source.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+    match normalized.as_str() {
+        "human" | "human_origin" | "humanorigin" => Some(HumanInputSource::sample_goal(
+            HumanOrigin::UserRequest,
+            title,
+        )),
+        "external" | "external_opportunity" | "externalopportunity" => Some(
+            ExternalOpportunitySource::sample_goal(ExternalSource::FreelanceJob, title),
+        ),
+        "system" | "system_trigger" | "systemtrigger" => Some(SystemGeneratedSource::sample_goal(
+            SystemTrigger::UnresolvedError,
+            title,
+        )),
+        "learning" | "learning_target" | "learningtarget" => Some(
+            LearningObjectiveSource::sample_goal(LearningTrigger::RepeatedFailure, title),
+        ),
+        "self_improvement" | "selfimprovement" | "improvement" | "improvement_target"
+        | "improvementtarget" => Some(SelfImprovementSource::sample_goal(
+            ImprovementTarget::ReasoningWorkflow,
+            title,
+        )),
+        _ => None,
     }
 }

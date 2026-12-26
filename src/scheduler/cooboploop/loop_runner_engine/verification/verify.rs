@@ -106,14 +106,21 @@ pub fn verify(runner: &mut LoopRunner) {
             runner.cognitive_completion_count = runner.cognitive_completion_count.saturating_add(1);
         }
         // Persist the completion state alongside the terminal status (section 4).
-        if let Some(mut goal_record) = runner.queue_guard().get(&goal.id) {
-            goal_record.completion_state =
-                Some(format!("{outcome} at {}", chrono::Utc::now().to_rfc3339()));
-            if let Err(e) = runner.queue_guard().update(&goal.id, goal_record) {
-                tracing::warn!(
-                    "verify: failed to persist completion state for goal '{}': {e}",
-                    goal.id
-                );
+        // Single guard acquisition: queue_guard() wraps a non-reentrant std
+        // Mutex, and an if-let scrutinee guard lives for the whole then-block,
+        // so a chained second queue_guard() call self-deadlocks the loop
+        // thread (it would block forever holding the ObjectiveQueue mutex).
+        {
+            let mut queue_guard = runner.queue_guard();
+            if let Some(mut goal_record) = queue_guard.get(&goal.id) {
+                goal_record.completion_state =
+                    Some(format!("{outcome} at {}", chrono::Utc::now().to_rfc3339()));
+                if let Err(e) = queue_guard.update(&goal.id, goal_record) {
+                    tracing::warn!(
+                        "verify: failed to persist completion state for goal '{}': {e}",
+                        goal.id
+                    );
+                }
             }
         }
         tracing::info!(

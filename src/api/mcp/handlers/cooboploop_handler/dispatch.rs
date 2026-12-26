@@ -2,7 +2,7 @@
 //!
 //! Extracted from `mod.rs` during the large-file split: this module owns the
 //! `ToolHandler` implementation (tool listing, health check, and the
-//! 42-arm dispatch match), while `mod.rs` keeps the handler struct and its
+//! 44-arm dispatch match), while `mod.rs` keeps the handler struct and its
 //! constructor. Child modules see the parent's private fields, so dispatch
 //! reaches queue/registries/runner directly without visibility widening.
 
@@ -62,6 +62,7 @@ impl ToolHandler for CooboploopToolsHandler {
             "cooboploop_modify_priority".to_string(),
             "cooboploop_interrupt_execution".to_string(),
             "cooboploop_set_strategic_status".to_string(),
+            "cooboploop_provide_knowledge".to_string(),
         ]
     }
 
@@ -114,7 +115,12 @@ impl ToolHandler for CooboploopToolsHandler {
                 let input: cooboploop_mod::CooboploopUpdateGoalStatusInput =
                     serde_json::from_value(args)
                         .map_err(|e| HandlerError::InvalidParams(e.to_string()))?;
-                Ok(cooboploop_mod::execute_cooboploop_update_goal_status(input, &self.queue).await)
+                Ok(cooboploop_mod::execute_cooboploop_update_goal_status(
+                    input,
+                    &self.queue,
+                    &self.experience_coordinator,
+                )
+                .await)
             }
             "cooboploop_delete_objective" => {
                 let input: cooboploop_mod::CooboploopDeleteObjectiveInput =
@@ -300,7 +306,15 @@ impl ToolHandler for CooboploopToolsHandler {
                 serde_json::from_value::<cooboploop_mod::CooboploopGetLoopStatusInput>(args)
                     .map_err(|e| HandlerError::InvalidParams(e.to_string()))?;
                 let runner = self.loop_runner.clone();
-                Ok(cooboploop_mod::execute_cooboploop_get_loop_status(&runner).await)
+                // G11: report the REAL audit/state summaries from the shared
+                // human-action handler instead of a throwaway instance.
+                Ok(
+                    cooboploop_mod::execute_cooboploop_get_loop_status(
+                        &runner,
+                        &self.human_handler,
+                    )
+                    .await,
+                )
             }
             "cooboploop_run_single_cycle" => {
                 serde_json::from_value::<cooboploop_mod::CooboploopRunSingleCycleInput>(args)
@@ -376,6 +390,7 @@ impl ToolHandler for CooboploopToolsHandler {
                 Ok(cooboploop_mod::execute_cooboploop_detect_hardware_changes(
                     &self.hardware_discovery,
                     &self.hardware_registry,
+                    &self.queue,
                 )
                 .await)
             }
@@ -419,6 +434,7 @@ impl ToolHandler for CooboploopToolsHandler {
                     &self.pending_opportunities,
                     &self.opportunity_store,
                     &self.queue,
+                    &self.research_manager,
                 )
                 .await)
             }
@@ -551,7 +567,12 @@ impl ToolHandler for CooboploopToolsHandler {
                     .get("action_id")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
-                Ok(cooboploop_mod::execute_approve_action(action_id, &self.queue).await)
+                Ok(cooboploop_mod::execute_approve_action(
+                    action_id,
+                    &self.queue,
+                    &self.human_handler,
+                )
+                .await)
             }
             "cooboploop_reject_proposal" => {
                 let input: serde_json::Value = serde_json::from_value(args)
@@ -560,7 +581,12 @@ impl ToolHandler for CooboploopToolsHandler {
                     .get("proposal_id")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
-                Ok(cooboploop_mod::execute_reject_proposal(proposal_id, &self.queue).await)
+                Ok(cooboploop_mod::execute_reject_proposal(
+                    proposal_id,
+                    &self.queue,
+                    &self.human_handler,
+                )
+                .await)
             }
             "cooboploop_review_opportunity" => {
                 use crate::scheduler::cooboploop::opportunity::{
@@ -577,6 +603,27 @@ impl ToolHandler for CooboploopToolsHandler {
                     .get("approve")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                // G11: record the review decision in the shared human-action
+                // handler so the audit log accumulates real history.
+                let dispatch_result = {
+                    let mut handler = match self.human_handler.lock() {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    handler.dispatch(
+                        crate::scheduler::cooboploop::human::HumanAction::ReviewOpportunity {
+                            opportunity_id: opportunity_id.clone(),
+                            approved: approve,
+                        },
+                        "human",
+                        None,
+                        None,
+                    )
+                };
+                tracing::debug!(
+                    dispatch_result = %dispatch_result,
+                    "review_opportunity recorded in shared human action handler"
+                );
                 // Review opportunity (Fix 17c): approve enqueues the derived
                 // goal, reject drops it; both paths record the decision in
                 // opportunity_intake_results so the state is durable.
@@ -685,10 +732,13 @@ impl ToolHandler for CooboploopToolsHandler {
                     .get("new_priority")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.5) as f32;
-                Ok(
-                    cooboploop_mod::execute_modify_priority(goal_id, new_priority, &self.queue)
-                        .await,
+                Ok(cooboploop_mod::execute_modify_priority(
+                    goal_id,
+                    new_priority,
+                    &self.queue,
+                    &self.human_handler,
                 )
+                .await)
             }
             "cooboploop_interrupt_execution" => {
                 let input: serde_json::Value = serde_json::from_value(args)
@@ -701,6 +751,7 @@ impl ToolHandler for CooboploopToolsHandler {
                     reason,
                     &self.queue,
                     &self.loop_runner,
+                    &self.human_handler,
                 )
                 .await)
             }
@@ -719,8 +770,19 @@ impl ToolHandler for CooboploopToolsHandler {
                     objective_id,
                     status,
                     &self.strategic_registry,
+                    &self.human_handler,
+                    &self.loop_runner,
                 )
                 .await)
+            }
+            "cooboploop_provide_knowledge" => {
+                let input: serde_json::Value = serde_json::from_value(args)
+                    .map_err(|e| HandlerError::InvalidParams(e.to_string()))?;
+                let content = input
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                Ok(cooboploop_mod::execute_provide_knowledge(content, &self.human_handler).await)
             }
             _ => Err(HandlerError::ToolNotFound(name.to_string())),
         }

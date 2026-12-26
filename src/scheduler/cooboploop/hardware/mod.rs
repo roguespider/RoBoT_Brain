@@ -51,6 +51,9 @@ impl DefaultHardwareAdapter {
 pub struct HardwareDiscovery {
     current_profile: Option<HardwareProfile>,
     snapshots: Vec<HardwareProfile>,
+    /// Hardware change descriptions from the most recent change detection
+    /// (Fix 14 / CoObOpLoop.md §7 OBSERVE: last-change diff).
+    last_changes: Vec<String>,
 }
 
 impl HardwareDiscovery {
@@ -58,6 +61,7 @@ impl HardwareDiscovery {
         Self {
             current_profile: None,
             snapshots: Vec::new(),
+            last_changes: Vec::new(),
         }
     }
 
@@ -156,7 +160,14 @@ impl HardwareDiscovery {
         }
 
         self.current_profile = Some(new_profile.clone());
+        self.last_changes = changes.clone();
         changes
+    }
+
+    /// Number of hardware changes recorded by the most recent change
+    /// detection (Fix 14 / CoObOpLoop.md §7 OBSERVE).
+    pub fn last_change_count(&self) -> usize {
+        self.last_changes.len()
     }
 }
 
@@ -166,9 +177,41 @@ impl Default for HardwareDiscovery {
     }
 }
 
+/// Derive the bounded runtime tier from a hardware profile (G7 / doc §12
+/// stages 4-5: Runtime Selection / Model-Workload Adaptation).
+///
+/// Bounded mapping — exactly three tiers, in evaluation order:
+/// 1. `"lightweight"` when compute pressure exceeds 0.8 AND fewer than 4
+///    compute units are available: the machine is both busy and small, so
+///    the loop should prefer the lightest runtime/workload configuration.
+/// 2. `"standard"` when a GPU is present OR at least 4 compute units are
+///    available: the default tier for adequately resourced machines.
+/// 3. `"minimal"` otherwise: constrained (no GPU, few compute units) but
+///    not under heavy pressure.
+///
+/// Compute pressure is `current_utilization_percent / 100.0`. Full model
+/// switching is AI-Runtime-scoped and deferred per AGENTS.md (local-first,
+/// Candle built last); this tier is the persisted, observable selection
+/// decision the cognitive cycle records on the shared hardware registry.
+pub fn derive_runtime_tier(profile: &HardwareProfile) -> &'static str {
+    let compute_pressure = profile.current_utilization_percent / 100.0;
+    if compute_pressure > 0.8 && profile.available_compute_units < 4.0 {
+        "lightweight"
+    } else if profile.gpu_model.is_some() || profile.available_compute_units >= 4.0 {
+        "standard"
+    } else {
+        "minimal"
+    }
+}
+
 /// Hardware registry for persisting hardware snapshots to SQLite.
 pub struct HardwareRegistry {
     connection: Option<rusqlite::Connection>,
+    /// Runtime tier selected from the latest hardware profile (G7 / §12
+    /// stages 4-5). Held on the shared registry so the MCP
+    /// cooboploop_get_hardware_profile tool surfaces the decision instead
+    /// of it living only in trace logs.
+    runtime_tier: Option<String>,
 }
 
 impl HardwareRegistry {
@@ -204,6 +247,7 @@ impl HardwareRegistry {
 
         Ok(Self {
             connection: Some(conn),
+            runtime_tier: None,
         })
     }
 
@@ -249,6 +293,19 @@ impl HardwareRegistry {
         .map_err(|e| format!("Failed to insert hardware snapshot: {}", e))?;
 
         Ok(())
+    }
+
+    /// Record the runtime tier selected from the current hardware profile
+    /// (G7 / §12 stages 4-5). Called by the cognitive cycle's hardware
+    /// stage after each profile update.
+    pub fn set_runtime_tier(&mut self, tier: &str) {
+        self.runtime_tier = Some(tier.to_string());
+    }
+
+    /// The currently selected runtime tier, if the cognitive cycle has
+    /// recorded one since startup (G7 / §12).
+    pub fn runtime_tier(&self) -> Option<&str> {
+        self.runtime_tier.as_deref()
     }
 
     /// Get the latest hardware profile from the registry.
