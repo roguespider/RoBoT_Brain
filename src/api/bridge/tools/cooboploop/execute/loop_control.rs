@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::api::bridge::tools::ToolOutput;
 use crate::api::bridge::tools::cooboploop::inputs::*;
+use crate::scheduler::cooboploop::human::HumanAction;
 
 /// Execute cooboploop_record_capability_outcome
 pub async fn execute_cooboploop_record_capability_outcome(
@@ -171,6 +172,19 @@ pub async fn execute_cooboploop_get_loop_status(
     let cognitive_stage = format!("{:?}", runner.current_cognitive_stage());
     let summary = runner.cycle_summary();
     let events: &[String] = runner.learning_events();
+    // G11 (doc §16 L621 "inspect reasoning/results"): every status inspection
+    // is routed through the shared handler as HumanAction::InspectReasoning,
+    // so the inspection itself lands in the SAME shared audit log the other
+    // human-action tools append to (all 10 §16 action types are constructed).
+    // The dispatch runs before the summaries are read so the reported counts
+    // include this inspection entry.
+    let reasoning_inspection = {
+        let mut handler = match human_handler.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        handler.dispatch(HumanAction::InspectReasoning, "human", None, None)
+    };
     // G11 (doc §16 L621): report the REAL audit/state summaries from the
     // shared human-action handler instead of a throwaway default instance,
     // so human tool calls accumulate observable history.
@@ -229,6 +243,7 @@ pub async fn execute_cooboploop_get_loop_status(
         "learning_events": events,
         "human_audit_summary": human_summary,
         "state_summary": state_summary_str,
+        "reasoning_inspection": reasoning_inspection,
         "last_proposal": last_proposal,
         "strategy_refinements": {
             "reinforced": reinforced_strategies,
@@ -244,14 +259,30 @@ pub async fn execute_cooboploop_run_single_cycle(
         std::sync::Mutex<crate::scheduler::cooboploop::loop_runner_engine::LoopRunner>,
     >,
 ) -> ToolOutput {
-    let mut runner = match loop_runner.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
+    // Extract the runner from the mutex before awaiting (the project's
+    // established extraction idiom, see CooboploopToolsHandler::new): a std
+    // MutexGuard held across the run_cycle await would make this tool's
+    // future !Send, violating the ToolHandler::execute_tool Send bound.
+    let mut runner = {
+        let mut guard = match loop_runner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        std::mem::take(&mut *guard)
     };
-    if let Err(error) = runner.run_cycle() {
+    let cycle_result = runner.run_cycle().await;
+    let cycles = runner.cycle_count();
+    // Restore the live runner so MCP control tools observe it again.
+    {
+        let mut guard = match loop_runner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = runner;
+    }
+    if let Err(error) = cycle_result {
         return ToolOutput::error(error);
     }
-    let cycles = runner.cycle_count();
     ToolOutput::success(serde_json::json!({
         "message": "Cycle completed",
         "status": "ok",
@@ -265,10 +296,18 @@ pub async fn execute_cooboploop_step_loop(
         std::sync::Mutex<crate::scheduler::cooboploop::loop_runner_engine::LoopRunner>,
     >,
 ) -> ToolOutput {
-    let mut runner = match loop_runner.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
+    // Extract the runner from the mutex before awaiting (the project's
+    // established extraction idiom, see CooboploopToolsHandler::new): a std
+    // MutexGuard held across the run_cycle await would make this tool's
+    // future !Send, violating the ToolHandler::execute_tool Send bound.
+    let mut runner = {
+        let mut guard = match loop_runner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        std::mem::take(&mut *guard)
     };
+    let mut cycle_error: Option<String> = None;
     if runner.phase == crate::scheduler::cooboploop::loop_runner_engine::CyclePhase::Wait {
         let resumed = runner.tick_heartbeat();
         if resumed {
@@ -276,27 +315,61 @@ pub async fn execute_cooboploop_step_loop(
             // counter — the phase stays Wait until the continuous loop's
             // periodic reevaluation finds useful work (WAIT -> OBSERVE, §20).
             // Run the cycle now instead of requiring a second step_loop() call.
-            if let Err(error) = runner.run_cycle() {
-                return ToolOutput::error(error);
+            if let Err(error) = runner.run_cycle().await {
+                cycle_error = Some(error);
             }
         }
+        let message = if resumed {
+            "Heartbeat resumed and cycle executed"
+        } else {
+            "Heartbeat waiting"
+        };
+        let status = if resumed { "resumed" } else { "waiting" };
+        let heartbeat_seconds = runner.heartbeat_secs.load(Ordering::SeqCst);
+        let reevaluation_interval_secs = runner.reevaluation_interval_secs.load(Ordering::SeqCst);
+        let phase = format!("{:?}", runner.phase);
+        let cycles_completed = runner.cycle_count();
+        // Restore the live runner so MCP control tools observe it again.
+        {
+            let mut guard = match loop_runner.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *guard = runner;
+        }
+        if let Some(error) = cycle_error {
+            return ToolOutput::error(error);
+        }
         return ToolOutput::success(serde_json::json!({
-            "message": if resumed { "Heartbeat resumed and cycle executed" } else { "Heartbeat waiting" },
-            "status": if resumed { "resumed" } else { "waiting" },
-            "heartbeat_seconds": runner.heartbeat_secs.load(Ordering::SeqCst),
-            "reevaluation_interval_secs": runner.reevaluation_interval_secs.load(Ordering::SeqCst),
-            "phase": format!("{:?}", runner.phase),
-            "cycles_completed": runner.cycle_count(),
+            "message": message,
+            "status": status,
+            "heartbeat_seconds": heartbeat_seconds,
+            "reevaluation_interval_secs": reevaluation_interval_secs,
+            "phase": phase,
+            "cycles_completed": cycles_completed,
         }));
     }
-    if let Err(error) = runner.run_cycle() {
+    if let Err(error) = runner.run_cycle().await {
+        cycle_error = Some(error);
+    }
+    let phase = format!("{:?}", runner.phase);
+    let cycles_completed = runner.cycle_count();
+    // Restore the live runner so MCP control tools observe it again.
+    {
+        let mut guard = match loop_runner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = runner;
+    }
+    if let Some(error) = cycle_error {
         return ToolOutput::error(error);
     }
     ToolOutput::success(serde_json::json!({
         "message": "Step completed",
         "status": "ok",
-        "phase": format!("{:?}", runner.phase),
-        "cycles_completed": runner.cycle_count(),
+        "phase": phase,
+        "cycles_completed": cycles_completed,
     }))
 }
 

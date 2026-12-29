@@ -1,5 +1,5 @@
 """
-test_cooboploop_human_tools.py - Fix 17 acceptance tests for the six
+test_cooboploop_human_tools.py - Fix 17 acceptance tests for the
 human-interaction CoObOpLoop MCP tools:
 
 - cooboploop_approve_action
@@ -8,6 +8,7 @@ human-interaction CoObOpLoop MCP tools:
 - cooboploop_modify_priority
 - cooboploop_interrupt_execution
 - cooboploop_set_strategic_status
+- cooboploop_provide_knowledge
 
 Every test asserts an OBSERVABLE state change (queue goal status, goal
 priority, pending-opportunity backlog, strategic objective status, loop
@@ -308,6 +309,39 @@ class TestCoObOpLoopHumanTools:
         assert assert_success(missing), f"set status not-found failed: {missing}"
         assert "strategic_objective_not_found" in missing.get("message", ""), (
             f"unexpected message: {missing}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_provide_knowledge_persists_to_knowledge_store(self, client):
+        # G12 (doc §16 L619 "provide knowledge"): the tool must persist the
+        # provided content to the app knowledge store, retrievable via the
+        # existing query_knowledge tool (same McpContext::knowledge instance).
+        token = uuid.uuid4().hex[:12]
+        content = f"Human-provided fact {token}: the CoObOpLoop audit trail is shared."
+        submitted = await client.call_tool(
+            "cooboploop_provide_knowledge", {"content": content}
+        )
+        assert assert_success(submitted), f"provide_knowledge failed: {submitted}"
+        assert "knowledge_submitted_and_recorded" in submitted.get("message", ""), (
+            f"unexpected message: {submitted}"
+        )
+
+        # The content must be retrievable from the knowledge store.
+        found = await client.call_tool("query_knowledge", {"query": token})
+        assert assert_success(found), f"query_knowledge failed: {found}"
+        items = found.get("items") or []
+        statements = [
+            item.get("statement", "") for item in items if isinstance(item, dict)
+        ]
+        assert any(content in statement for statement in statements), (
+            f"provided knowledge not retrievable: {found}"
+        )
+
+        # Empty content is rejected honestly (no store write attempted).
+        empty = await client.call_tool("cooboploop_provide_knowledge", {"content": ""})
+        assert assert_success(empty), f"empty-content call failed: {empty}"
+        assert "knowledge_submission_failed" in empty.get("message", ""), (
+            f"unexpected message: {empty}"
         )
 
     @pytest.mark.asyncio

@@ -183,6 +183,15 @@ impl ResearchManager {
         &self.objectives
     }
 
+    /// Number of pending research objectives (§10 / T-COO-08 research-wait
+    /// input). `dispatch_next` removes each objective once it is dispatched
+    /// (or resolved as already known), so the live store length is an honest
+    /// pending count. Wired into `IdleState::high_value_research_pending` on
+    /// every cognitive cycle so the Research activity category can fire.
+    pub fn pending_objective_count(&self) -> usize {
+        self.objectives.len()
+    }
+
     /// Set the memory repository for research result persistence (§11 / T8.3).
     /// Persistence happens inside `record_research_experience`; the trait
     /// exposes only `store()`, so no read-side accessor exists (Fix 18:

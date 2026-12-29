@@ -8,8 +8,8 @@ use super::db_checks;
 use super::file_checks;
 use super::helpers::resolve_db_path;
 
-/// Main discovery function — runs all 12 checks.
-pub fn discover() -> Vec<AgentGoal> {
+/// Main discovery function — runs all 13 checks.
+pub fn discover(knowledge_store: Option<&crate::knowledge::KnowledgeStore>) -> Vec<AgentGoal> {
     let mut goals = Vec::new();
 
     // ---- Check 1: Failed tests (existing) ----
@@ -32,6 +32,7 @@ pub fn discover() -> Vec<AgentGoal> {
             status: GoalStatus::Discovered,
             priority: 0.9,
             source: ObjectiveSource::SystemTrigger,
+            improvement_target: None,
             expected_value: 1.0,
             risk: 0.1,
             learning_value: 0.5,
@@ -75,6 +76,7 @@ pub fn discover() -> Vec<AgentGoal> {
                         status: GoalStatus::Discovered,
                         priority: 1.0,
                         source: ObjectiveSource::SystemTrigger,
+                        improvement_target: None,
                         expected_value: 1.0,
                         risk: 0.1,
                         learning_value: 0.3,
@@ -135,6 +137,9 @@ pub fn discover() -> Vec<AgentGoal> {
             );
         }
     }
+
+    // ---- Check 13: Memory inconsistency (Contradicts relations, §3.3) ----
+    goals.extend(db_checks::check_memory_inconsistency(knowledge_store));
 
     goals
 }

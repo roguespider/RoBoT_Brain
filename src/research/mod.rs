@@ -3,6 +3,7 @@ pub mod atom;
 #[cfg(feature = "http")]
 pub mod bluesky;
 pub mod brave;
+pub mod chains;
 pub mod config;
 pub mod counter_arguments;
 pub mod crossref;

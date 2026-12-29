@@ -9,6 +9,8 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use crate::api::bridge::tools::ToolOutput;
+use crate::common::data_contracts::adapters;
+use crate::common::data_contracts::contract_validator::ContractValidator;
 use crate::database::models::{MemoryCard, Observation};
 use crate::database::queries;
 use crate::database::sqlite::SqliteDatabase;
@@ -104,6 +106,24 @@ pub async fn execute_store_memory(
     let repo = SqliteMemoryRepository::new((**database).clone());
     MemoryRepository::store(&repo, &memory_item)?;
 
+    // Chapter 5.6 MemoryRecord contract: adapt the persisted memory card into
+    // the canonical contract on the live request path and consume it through
+    // the validator (Chapter 5.2: versioned, self-describing).
+    let memory_record = adapters::memory_record_from_card(&memory_from_exp);
+    let memory_contract_valid =
+        ContractValidator::all_valid(&ContractValidator::validate_contract(
+            &memory_record.metadata.version,
+            &memory_record.metadata.correlation_id,
+            &memory_record.metadata.source,
+            memory_record.confidence,
+        ));
+    tracing::debug!(
+        memory_record_id = %memory_record.id,
+        memory_record_confidence = memory_record.confidence,
+        memory_contract_valid,
+        "MemoryRecord contract produced for store_memory request path"
+    );
+
     // Audit the storage operation (Architecture Chapter 21).
     {
         let mut guard = storage
@@ -116,7 +136,25 @@ pub async fn execute_store_memory(
             "store_memory_tool",
         );
         audit_record.add_provenance("mcp_store_memory");
-        guard.audit(audit_record);
+        guard.audit(audit_record.clone());
+        // Persist the audit entry to the storage_audits table (spec Chapter
+        // 21) so the audit trail survives across restarts. Best-effort:
+        // a persistence failure is logged, never fatal to the store path.
+        let provenance = audit_record.provenance.join(",");
+        if let Err(e) = crate::database::repositories::insert_storage_audit(
+            &conn,
+            crate::database::repositories::StorageAuditParams {
+                data_id: &audit_record.data_id,
+                layer: audit_record.layer.label(),
+                action: &audit_record.action,
+                actor: &audit_record.actor,
+                schema_version: Some(&audit_record.schema_version),
+                data_version: Some(&audit_record.data_version),
+                provenance: Some(&provenance),
+            },
+        ) {
+            tracing::warn!("Failed to persist storage audit: {}", e);
+        }
     }
 
     // Store embedding: client-provided embedding takes priority.
@@ -134,8 +172,9 @@ pub async fn execute_store_memory(
         Some((emb, "client".to_string()))
     } else if memory_conf >= SELECTIVE_EMBED_THRESHOLD && memory_imp >= SELECTIVE_EMBED_THRESHOLD {
         // Selective: memories meeting threshold get hash-based fallback
-        crate::memory::generate_embedding(&memory_item.content, memory_conf, memory_imp)
-            .map(|emb| (emb, "hash-based".to_string()))
+        // (marked non-semantic by EmbeddingOrigin::HashFallback)
+        crate::memory::lexical_hash_signature(&memory_item.content, memory_conf, memory_imp)
+            .map(|marked| (marked.values, "hash-based".to_string()))
     } else {
         // Low-value memories use hybrid retrieval (graph + symbolic search)
         None

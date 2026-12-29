@@ -10,7 +10,7 @@
 //! real video metadata, including a real watch URL per result.
 
 use crate::research::errors::ResearchError;
-use crate::research::provider::{SearchProvider, SearchResult, SearchResults, SearchSource};
+use crate::research::provider::{SearchProvider, SearchQuery, SearchResult, SearchResults, SearchSource};
 use serde::Deserialize;
 
 const ENDPOINT: &str = "https://www.googleapis.com/youtube/v3/search";
@@ -272,18 +272,19 @@ impl Default for YouTubeProvider {
 impl SearchProvider for YouTubeProvider {
     fn search(
         &self,
-        query: &str,
+        query: &SearchQuery,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<SearchResults, ResearchError>> + Send>,
     > {
-        let query = query.to_string();
+        let query_text = query.query.clone();
+        let max_results = query.max_results.clamp(1, 10);
         let provider = YouTubeProvider::new();
         Box::pin(async move {
-            let results = provider.fetch(&query, false, 10).await?;
+            let results = provider.fetch(&query_text, false, max_results).await?;
             Ok(SearchResults {
                 results,
                 provider: PROVIDER.to_string(),
-                query,
+                query: query_text,
                 retrieved_at: chrono::Utc::now(),
             })
         })

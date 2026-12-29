@@ -1,59 +1,43 @@
-//! Research pipeline orchestration (research_engine.md R5).
-//!
-//! Orchestrates: search -> failover -> rank -> cap -> extract -> compare -> evidence.
-//!
-//! Every stage is bounded (Rule 2 context protection, Rule 5 timeouts) and every
-//! failure is reported as a structured `ResearchError` rather than as an empty
-//! success (Rule 6). The output is an evidence packet the LLM reasons over; raw
-//! provider content never crosses this boundary (Rule 9).
+//! Pipeline orchestration: the provider chain, failover, and the bounded stage
+//! sequence of `ResearchPipeline::run_pipeline` (research_engine.md R5).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::database::sqlite::SqliteDatabase;
+use crate::experience::{ResearchEvidenceCounts, ResearchExperienceOptions, ResearchOutcome};
 use crate::research::errors::{CancellationToken, ResearchError};
-use crate::research::provider::SearchProvider;
+use crate::research::provider::{SearchProvider, SearchQuery, SearchSource};
 
-/// Research mode, which selects the stage budget.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    /// 1-3 sources, under 5 seconds (R6).
-    Quick,
-    /// Sub-questions, multi-iteration, up to 60 seconds (R7).
-    Deep,
-    /// Heuristic selection between quick and deep.
-    Auto,
-}
+use super::analysis::{
+    confidence_for_packet, derive_outcome, detect_contradictions_for_packet, outcome_label_for,
+};
+use super::mode::{Mode, resolve_auto_mode};
+use super::ranking::rank_results;
 
-impl Mode {
-    /// The name recorded in the research experience.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Mode::Quick => "quick",
-            Mode::Deep => "deep",
-            Mode::Auto => "auto",
-        }
-    }
-
-    /// The overall wall-clock budget for this mode.
-    fn budget(&self) -> Duration {
-        match self {
-            Mode::Quick => Duration::from_secs(5),
-            Mode::Deep => Duration::from_secs(60),
-            Mode::Auto => Duration::from_secs(15),
-        }
-    }
-
-    /// The source cap for this mode (R6 caps quick mode at 3).
-    ///
-    /// The quick ceiling is the strictest applicable limit; a deployment that
-    /// configures a lower global cap gets that lower cap.
-    fn source_cap(&self) -> usize {
-        let configured = crate::research::get_config().max_sources;
-        match self {
-            Mode::Quick => configured.min(crate::research::quick_research::QUICK_MAX_SOURCES),
-            _ => configured,
-        }
-    }
+/// Grouped inputs for recording one research experience (R13, Rule 7).
+///
+/// Factored into a params struct so `ResearchPipeline::record_experience`
+/// keeps a stable, readable signature. The `confidence` and
+/// `evidence_counts` fields carry the evidence-derived signals when the run
+/// gathered them (Rule 7: score/confidence from the evidence packet); a
+/// timed-out or cancelled run passes `None`, keeping the documented neutral
+/// default rather than inventing one.
+struct ExperienceRecordParams<'a> {
+    /// The research query that was run.
+    query: &'a str,
+    /// The resolved research mode.
+    mode: Mode,
+    /// Source URLs actually used (Rule 7 "sources used").
+    source_urls: Vec<String>,
+    /// Tri-state outcome label of the run.
+    outcome: &'a str,
+    /// Wall-clock duration of the research operation.
+    duration: Duration,
+    /// Evidence-derived confidence, when the run gathered one.
+    confidence: Option<f32>,
+    /// Evidence-derived counts, when the run gathered them.
+    evidence_counts: Option<ResearchEvidenceCounts>,
 }
 
 /// The full provider chain the pipeline may query.
@@ -64,6 +48,8 @@ pub struct ResearchPipeline {
     /// Destination for promoted findings. A validated finding is written through
     /// this repository so the promotion is durable rather than transient (R12).
     memory_repository: Option<Arc<dyn crate::memory::repository::MemoryRepository>>,
+    /// SQLite database handle used to persist research experiences.
+    database: Option<Arc<SqliteDatabase>>,
 }
 
 impl ResearchPipeline {
@@ -73,6 +59,7 @@ impl ResearchPipeline {
             cancellation: Arc::new(CancellationToken::new()),
             started: Instant::now(),
             memory_repository: None,
+            database: None,
         }
     }
 
@@ -86,6 +73,12 @@ impl ResearchPipeline {
         repository: Arc<dyn crate::memory::repository::MemoryRepository>,
     ) -> Self {
         self.memory_repository = Some(repository);
+        self
+    }
+
+    /// Attach the SQLite database handle used to persist research experiences.
+    pub fn with_database(mut self, db: Arc<SqliteDatabase>) -> Self {
+        self.database = Some(db);
         self
     }
 
@@ -109,10 +102,12 @@ impl ResearchPipeline {
     ///
     /// The first provider that returns results wins. Every failure encountered
     /// along the way is preserved in the returned error when all providers fail,
-    /// so the cause is not lost (Rule 6).
+    /// so the cause is not lost (Rule 6). Providers whose `supports()` rejects
+    /// the query's source type are skipped rather than queried, so a
+    /// SearchSource-typed query routes only to supporting providers (R4).
     async fn search_with_failover(
         &self,
-        query: &str,
+        query: &SearchQuery,
         token: &CancellationToken,
     ) -> Result<Vec<crate::research::provider::SearchResult>, ResearchError> {
         if self.providers.is_empty() {
@@ -126,6 +121,14 @@ impl ResearchPipeline {
         for provider in &self.providers {
             if token.is_cancelled() {
                 return Err(ResearchError::Cancelled);
+            }
+            if !provider.supports(query.source.clone()) {
+                failures.push(format!(
+                    "{}: does not support source {:?}",
+                    provider.name(),
+                    query.source
+                ));
+                continue;
             }
             match provider.search(query).await {
                 Ok(results) if !results.results.is_empty() => return Ok(results.results),
@@ -159,8 +162,31 @@ impl ResearchPipeline {
             });
         }
 
+        // research_engine.md "Auto-selection": Mode::Auto is resolved from
+        // query complexity before any budget or cap is selected, so an auto run
+        // gets the stage bounds that fit the query rather than a flat middle
+        // tier. A complex auto query routes through the deep sub-question path
+        // (R7); an explicit Mode::Deep is not re-expanded here because
+        // `deep_research::run_deep` owns that expansion for its own rounds.
+        let requested_auto = mode == Mode::Auto;
+        let mode = if requested_auto {
+            resolve_auto_mode(trimmed)
+        } else {
+            mode
+        };
+        if requested_auto && mode == Mode::Deep {
+            // Boxed to break the async-future size cycle (E0733): this fn
+            // awaits `run_deep`, whose sub-question loop awaits this fn again;
+            // the heap pointer keeps both future types finite.
+            return Box::pin(crate::research::deep_research::run_deep(self, trimmed)).await;
+        }
+
         let budget = mode.budget();
         let started = Instant::now();
+        // The provider chain is queried through a bounded SearchQuery so every
+        // provider receives the same source type and result ceiling
+        // (research_engine.md SearchQuery: max_results bounded by context).
+        let search_query = SearchQuery::new(trimmed, SearchSource::Web, mode.source_cap());
         // The token is moved into the search future so that a timeout can
         // cancel it: dropping the future stops the in-flight provider fetch,
         // which is what Rule 5 ("cancellation must stop all in-flight fetches")
@@ -169,7 +195,9 @@ impl ResearchPipeline {
         let token = Arc::clone(&self.cancellation);
         let search_token = token.clone();
         let search = async move {
-            let results = self.search_with_failover(trimmed, &search_token).await;
+            let results = self
+                .search_with_failover(&search_query, &search_token)
+                .await;
             (results, search_token)
         };
 
@@ -182,47 +210,83 @@ impl ResearchPipeline {
                 // pattern analysis can see which queries time out (R13).
                 // Dropping the token stops any in-flight provider fetch.
                 self.cancellation.cancel();
-                self.record_experience(trimmed, mode, Vec::new(), "failed", started.elapsed());
+                self.record_experience(ExperienceRecordParams {
+                    query: trimmed,
+                    mode,
+                    source_urls: Vec::new(),
+                    outcome: "failed",
+                    duration: started.elapsed(),
+                    confidence: None,
+                    evidence_counts: None,
+                })
+                .await;
                 return Err(ResearchError::Timeout {
                     query: trimmed.to_string(),
                     elapsed: started.elapsed(),
                 });
             }
         };
-        let raw_results = raw_results?;
+        let raw_results = match raw_results {
+            Ok(results) => results,
+            Err(e) => {
+                // Rule 7: every research operation records its outcome, and a
+                // total provider failure is one. There is no evidence packet on
+                // this path, so confidence and evidence counts stay None (the
+                // documented neutral default) and the outcome is the tri-state
+                // "failed". Recording here keeps the experience engine's
+                // failure signal complete instead of dropping the row on the
+                // error path (the timeout and cancellation paths above already
+                // record; this closes the provider-failure path).
+                self.record_experience(ExperienceRecordParams {
+                    query: trimmed,
+                    mode,
+                    source_urls: Vec::new(),
+                    outcome: "failed",
+                    duration: started.elapsed(),
+                    confidence: None,
+                    evidence_counts: None,
+                })
+                .await;
+                return Err(e);
+            }
+        };
 
         if self.is_cancelled() {
-            self.record_experience(trimmed, mode, Vec::new(), "failed", started.elapsed());
+            self.record_experience(ExperienceRecordParams {
+                query: trimmed,
+                mode,
+                source_urls: Vec::new(),
+                outcome: "failed",
+                duration: started.elapsed(),
+                confidence: None,
+                evidence_counts: None,
+            })
+            .await;
             return Err(ResearchError::Cancelled);
         }
 
         // Rank by relevance, then apply the context cap. When Jina is configured
-        // its reranker performs the ordering (R4); otherwise the pipeline's own
-        // relevance ordering applies. The truncation marker is carried into the
-        // packet's limitations so the LLM can see what was dropped rather than
-        // believing the list is exhaustive (R15).
-        let ranked = {
-            #[cfg(feature = "http")]
-            {
-                let jina = crate::research::jina::JinaProvider::new();
-                if jina.is_configured() {
-                    jina.rerank(raw_results)
-                } else {
-                    sort_by_relevance(raw_results)
-                }
-            }
-            #[cfg(not(feature = "http"))]
-            {
-                sort_by_relevance(raw_results)
-            }
-        };
+        // its embedding reranker performs the ordering (R4), falling back to the
+        // relevance ordering if the embeddings call fails; otherwise the
+        // pipeline's own relevance ordering applies. The truncation marker is
+        // carried into the packet's limitations so the LLM can see what was
+        // dropped rather than believing the list is exhaustive (R15).
+        let ranked = rank_results(trimmed, raw_results).await;
         let (top_results, truncation_marker) =
             crate::research::sanitize::cap_and_truncate(ranked, mode.source_cap());
 
-        let sources: Vec<crate::research::Source> = top_results
+        // Content-retrieval stage: replace the provider snippets with the
+        // pages' own text, bounded by the remainder of the mode budget. A
+        // source whose content cannot be retrieved keeps its sanitized
+        // snippet, so the packet degrades honestly instead of silently
+        // shrinking.
+        let mut sources: Vec<crate::research::Source> = top_results
             .iter()
             .map(|r| self.build_source(r, trimmed))
             .collect();
+        let retrieval_budget = budget.saturating_sub(started.elapsed());
+        self.enrich_source_contents(&mut sources, retrieval_budget)
+            .await;
 
         let findings = self.build_findings(&sources);
         let contradictions = detect_contradictions_for_packet(&findings);
@@ -244,11 +308,12 @@ impl ResearchPipeline {
         }
 
         let confidence = confidence_for_packet(&sources, &findings, &contradictions);
-        let outcome_label = if confidence >= 0.7 {
-            "solved"
-        } else {
-            "partial"
-        };
+        // The promotion outcome is derived from signals independent of the
+        // confidence score (contradictions among the results, distinct-source
+        // count). Deriving it from confidence would make the Rule 8 gate
+        // ("confidence >= 0.7 AND outcome = solved") tautological.
+        let research_outcome = derive_outcome(&contradictions, &sources);
+        let outcome_label = outcome_label_for(&research_outcome);
         if confidence < 0.7 {
             limitations.push(format!(
                 "Confidence {confidence:.2} is below the 0.70 threshold, so this evidence will not be promoted to permanent memory."
@@ -258,12 +323,25 @@ impl ResearchPipeline {
         let source_urls: Vec<String> = sources.iter().map(|s| s.url.clone()).collect();
         // The pipeline's own elapsed time is the true research duration, which
         // includes every provider round rather than just the last stage (R13).
-        self.record_experience(trimmed, mode, source_urls, outcome_label, self.elapsed());
+        self.record_experience(ExperienceRecordParams {
+            query: trimmed,
+            mode,
+            source_urls,
+            outcome: outcome_label,
+            duration: self.elapsed(),
+            confidence: Some(confidence),
+            evidence_counts: Some(ResearchEvidenceCounts {
+                findings: findings.len(),
+                sources: sources.len(),
+                contradictions: contradictions.len(),
+            }),
+        })
+        .await;
 
         // Memory promotion gate (R12, Rule 8): promote to permanent memory
         // ONLY if experience validates it (confidence >= 0.7 AND outcome = solved).
-        if confidence >= 0.7 && outcome_label == "solved" {
-            let promoted = self.promote_findings(&findings, &sources, confidence, outcome_label);
+        if confidence >= 0.7 && matches!(research_outcome, ResearchOutcome::Solved) {
+            let promoted = self.promote_findings(&findings, &sources, confidence, research_outcome);
             tracing::debug!(
                 promoted,
                 candidates = findings.len(),
@@ -329,21 +407,38 @@ impl ResearchPipeline {
     }
 
     /// Record the research experience (R13, Rule 7).
-    fn record_experience(
-        &self,
-        query: &str,
-        mode: Mode,
-        source_urls: Vec<String>,
-        outcome: &str,
-        duration: Duration,
-    ) {
-        crate::experience::record_research(
-            query.to_string(),
-            source_urls,
-            mode.as_str().to_string(),
-            duration,
-            outcome.to_string(),
-        );
+    ///
+    /// The params' `confidence` and `evidence_counts` carry the evidence-
+    /// derived signals when the run gathered them (Rule 7: score/confidence
+    /// from the evidence packet). A timed-out or cancelled run has no packet
+    /// and passes `None`, which keeps the documented neutral default rather
+    /// than inventing one.
+    async fn record_experience(&self, params: ExperienceRecordParams<'_>) {
+        let experience =
+            crate::experience::record_research_with_evidence(ResearchExperienceOptions {
+                query: params.query.to_string(),
+                source_urls: params.source_urls,
+                mode: params.mode.as_str().to_string(),
+                duration: params.duration,
+                outcome: ResearchOutcome::from(params.outcome),
+                confidence: params.confidence,
+                evidence_counts: params.evidence_counts,
+            });
+        // Persist the experience to the database if a database handle is available.
+        // `record_experience` is itself async, so await the save directly instead
+        // of bridging with block_in_place/Handle::current/block_on (which panics
+        // with "Cannot start a runtime from within a runtime" inside a runtime).
+        if let Some(ref db) = self.database {
+            let db = Arc::clone(db);
+            let experience = experience.clone();
+            if let Err(e) = crate::experience::save_experience(db, &experience).await {
+                tracing::warn!(
+                    experience_id = %experience.id,
+                    error = %e,
+                    "Failed to persist research experience"
+                );
+            }
+        }
     }
 
     /// Promote validated findings to permanent memory (R12, Rule 8).
@@ -357,8 +452,12 @@ impl ResearchPipeline {
         findings: &[crate::research::Finding],
         sources: &[crate::research::Source],
         confidence: f32,
-        outcome: &str,
+        outcome: ResearchOutcome,
     ) -> usize {
+        // The memory-side gate consumes the outcome as its string form; the
+        // independent signal itself is derived by `derive_outcome`, never from
+        // the confidence score.
+        let outcome_label = outcome_label_for(&outcome);
         let Some(repository) = self.memory_repository.as_deref() else {
             tracing::warn!(
                 findings = findings.len(),
@@ -379,7 +478,11 @@ impl ResearchPipeline {
                 query: source.query_used.clone(),
             };
             match crate::memory::promote_research_finding(
-                finding, confidence, outcome, provenance, repository,
+                finding,
+                confidence,
+                outcome_label,
+                provenance,
+                repository,
             ) {
                 Ok(memory_id) => {
                     promoted += 1;
@@ -400,193 +503,4 @@ impl ResearchPipeline {
         }
         promoted
     }
-}
-
-/// Order results by descending relevance, highest first (R5).
-fn sort_by_relevance(
-    results: Vec<crate::research::provider::SearchResult>,
-) -> Vec<crate::research::provider::SearchResult> {
-    let mut sorted = results;
-    sorted.sort_by(|a, b| {
-        b.relevance
-            .partial_cmp(&a.relevance)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    sorted
-}
-
-/// Derive overall confidence from the evidence actually gathered.
-///
-/// Confidence rises with independent sources that carry content and falls when
-/// sources disagree, so a single weak source cannot clear the promotion gate.
-pub fn confidence_for_packet(
-    sources: &[crate::research::Source],
-    findings: &[crate::research::Finding],
-    contradictions: &[crate::research::Contradiction],
-) -> f32 {
-    if sources.is_empty() {
-        return 0.0;
-    }
-    let distinct_urls = sources
-        .iter()
-        .map(|s| s.url.as_str())
-        .collect::<std::collections::HashSet<_>>()
-        .len();
-    let with_content = findings.len();
-
-    // Agreement ratio across independently-sourced findings.
-    let pairs = if findings.is_empty() {
-        0
-    } else {
-        findings.len() * findings.len().saturating_sub(1) / 2
-    };
-    let conflicts = contradictions.len();
-    let agreement = if pairs == 0 {
-        1.0
-    } else {
-        1.0 - (conflicts as f32 / pairs as f32)
-    };
-
-    // Corroboration: more distinct sources with content means more support.
-    let corroboration = (distinct_urls.min(5) as f32 / 5.0).clamp(0.0, 1.0);
-    let content_ratio = if sources.is_empty() {
-        0.0
-    } else {
-        with_content as f32 / sources.len() as f32
-    };
-
-    let score = 0.5 * corroboration + 0.3 * agreement + 0.2 * content_ratio;
-    score.clamp(0.0, 1.0)
-}
-
-/// Detect genuine contradictions between high-confidence findings.
-///
-/// Two findings contradict only when they make opposing claims about the same
-/// subject. Requiring an explicit opposition signal — a shared subject plus a
-/// negation or a stance marker — is what stops two agreeing sources phrased
-/// differently from being reported as a conflict (DoD 8).
-///
-/// Exposed so deep mode can run the same detection across its merged rounds
-/// instead of applying a second, weaker rule.
-pub fn detect_contradictions_for_packet(
-    findings: &[crate::research::Finding],
-) -> Vec<crate::research::Contradiction> {
-    let mut contradictions = Vec::new();
-    for (i, a) in findings.iter().enumerate() {
-        for b in findings.iter().skip(i + 1) {
-            if a.source_url == b.source_url {
-                continue;
-            }
-            if a.confidence < 0.7 || b.confidence < 0.7 {
-                continue;
-            }
-            let Some(subject) = shared_subject(&a.statement, &b.statement) else {
-                continue;
-            };
-            let Some(opposition) = detect_opposition(&a.statement, &b.statement, &subject) else {
-                continue;
-            };
-            contradictions.push(crate::research::Contradiction {
-                claim_a: a.statement.clone(),
-                claim_b: b.statement.clone(),
-                source_a_url: a.source_url.clone(),
-                source_b_url: b.source_url.clone(),
-                resolution: Some(opposition),
-            });
-        }
-    }
-    contradictions
-}
-
-/// The longest run of shared significant words between two statements.
-///
-/// A shared subject is the precondition for a contradiction: two claims can only
-/// disagree if they are about the same thing.
-fn shared_subject(a: &str, b: &str) -> Option<String> {
-    let a_words = significant_words(a);
-    let b_words = significant_words(b);
-    let mut best: Option<String> = None;
-    for word in &a_words {
-        if b_words.iter().any(|w| w == word) && word.chars().count() >= 5 {
-            let candidate = word.clone();
-            if best.as_ref().is_none_or(|b| candidate.len() > b.len()) {
-                best = Some(candidate);
-            }
-        }
-    }
-    best
-}
-
-/// Lowercase content words of at least four characters, minus stop words.
-fn significant_words(text: &str) -> Vec<String> {
-    text.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.len() >= 4)
-        .filter(|w| !STOP_WORDS.contains(w))
-        .map(|w| w.to_string())
-        .collect()
-}
-
-/// Words that carry no topical information.
-const STOP_WORDS: [&str; 24] = [
-    "about", "after", "again", "against", "along", "also", "been", "being", "between", "both",
-    "could", "does", "from", "have", "into", "more", "most", "other", "over", "same", "should",
-    "such", "than", "there",
-];
-
-/// Negation and stance markers that indicate opposing claims.
-const OPPOSITION_MARKERS: [&str; 6] = [
-    "not",
-    "never",
-    "no evidence",
-    "contradicts",
-    "disproves",
-    "refutes",
-];
-
-/// Decide whether two statements about a shared subject actually disagree.
-///
-/// Returns a human-readable description of the opposition, or `None` when the
-/// statements do not conflict. The comparison is deliberately conservative:
-/// reporting no contradiction is correct, whereas a false contradiction hides
-/// agreement and misleads the reasoning step.
-fn detect_opposition(a: &str, b: &str, subject: &str) -> Option<String> {
-    let a_lower = a.to_lowercase();
-    let b_lower = b.to_lowercase();
-    let a_negated = has_negation(&a_lower);
-    let b_negated = has_negation(&b_lower);
-    let a_numeric = numbers_in(&a_lower);
-    let b_numeric = numbers_in(&b_lower);
-
-    // Opposing polarity on the same subject: one affirms, one denies.
-    if a_negated != b_negated {
-        return Some(format!(
-            "Sources disagree on whether '{subject}' holds; the claims use opposing polarity and require manual review."
-        ));
-    }
-
-    // The same subject with different measured values is a real conflict.
-    if let (Some(a_num), Some(b_num)) = (a_numeric, b_numeric)
-        && a_num != b_num
-    {
-        return Some(format!(
-            "Sources report different values for '{subject}' ({a_num} vs {b_num}); the figures require manual reconciliation."
-        ));
-    }
-
-    None
-}
-
-/// Whether a statement contains an explicit negation or stance marker.
-fn has_negation(text: &str) -> bool {
-    OPPOSITION_MARKERS
-        .iter()
-        .any(|marker| text.contains(marker))
-}
-
-/// The first numeric token in a statement, if any.
-fn numbers_in(text: &str) -> Option<String> {
-    text.split(|c: char| !c.is_alphanumeric() && c != '.')
-        .find(|token| !token.is_empty() && token.chars().any(|c| c.is_ascii_digit()))
-        .map(|t| t.to_string())
 }

@@ -4,7 +4,7 @@
 //! memory organization, execution reliability.
 
 use crate::scheduler::cooboploop::queue::{AgentGoal, GoalStatus};
-use crate::scheduler::cooboploop::sources::ObjectiveSource;
+use crate::scheduler::cooboploop::sources::{ImprovementTarget, ObjectiveSource};
 
 // ---------------------------------------------------------------------------
 // 1. Reasoning workflows — low-efficiency learning updates
@@ -56,6 +56,7 @@ pub(super) fn check_reasoning_workflows(conn: &rusqlite::Connection) -> Vec<Agen
             status: GoalStatus::Discovered,
             priority: (0.6 + (0.5 - confidence) * 0.4) as f32,
             source: ObjectiveSource::ImprovementTarget,
+            improvement_target: Some(ImprovementTarget::ReasoningWorkflow),
             expected_value: 1.0,
             risk: 0.3,
             learning_value: 0.9,
@@ -82,15 +83,18 @@ pub(super) fn check_reasoning_workflows(conn: &rusqlite::Connection) -> Vec<Agen
 
 pub(super) fn check_planning(conn: &rusqlite::Connection) -> Vec<AgentGoal> {
     let mut goals = Vec::new();
+    // The live objective queue persists to the `objectives` table
+    // (ObjectiveQueue::open / enqueue); the migration-013 `objective_queue`
+    // table is vestigial and never written, so read the real table.
     let sql = "\
-        SELECT id, title, status, priority, expected_value, last_evaluated \
-        FROM objective_queue \
+        SELECT id, title, status, priority, expected_value, last_evaluation \
+        FROM objectives \
         WHERE status IN ('Failed', 'Rejected', 'Cancelled') \
            OR expected_value < 0.3 \
         ORDER BY \
             CASE status WHEN 'Failed' THEN 0 WHEN 'Rejected' THEN 1 WHEN 'Cancelled' THEN 2 ELSE 3 END, \
             expected_value ASC, \
-            last_evaluated DESC \
+            last_evaluation DESC \
         LIMIT 10";
     let mut stmt = match conn.prepare(sql) {
         Ok(s) => s,
@@ -133,6 +137,7 @@ pub(super) fn check_planning(conn: &rusqlite::Connection) -> Vec<AgentGoal> {
             status: GoalStatus::Discovered,
             priority: (priority + priority_boost) as f32,
             source: ObjectiveSource::ImprovementTarget,
+            improvement_target: Some(ImprovementTarget::Planning),
             expected_value: 1.0,
             risk: 0.3,
             learning_value: 0.8,
@@ -159,13 +164,12 @@ pub(super) fn check_planning(conn: &rusqlite::Connection) -> Vec<AgentGoal> {
 
 pub(super) fn check_tool_usage(conn: &rusqlite::Connection) -> Vec<AgentGoal> {
     let mut goals = Vec::new();
+    // CapabilityRegistry persists (id, name, level, last_assessed,
+    // success_rate); success_rate is the tracked success measure, so read the
+    // real columns instead of the nonexistent success_count/total_count.
     let sql = "\
-        SELECT name, success_count, total_count, \
-               CASE WHEN total_count > 0 \
-                    THEN CAST(success_count AS FLOAT) / total_count \
-                    ELSE 0.0 END as rate \
+        SELECT name, level, CAST(success_rate AS FLOAT) as rate \
         FROM capabilities \
-        WHERE total_count >= 5 \
         ORDER BY rate ASC \
         LIMIT 10";
     let mut stmt = match conn.prepare(sql) {
@@ -177,10 +181,9 @@ pub(super) fn check_tool_usage(conn: &rusqlite::Connection) -> Vec<AgentGoal> {
     };
     let rows = match stmt.query_map([], |row| {
         let name: String = row.get(0)?;
-        let success: i64 = row.get(1)?;
-        let total: i64 = row.get(2)?;
-        let rate: f64 = row.get(3)?;
-        Ok((name, success, total, rate))
+        let level: String = row.get(1)?;
+        let rate: f64 = row.get(2)?;
+        Ok((name, level, rate))
     }) {
         Ok(r) => r,
         Err(e) => {
@@ -189,7 +192,7 @@ pub(super) fn check_tool_usage(conn: &rusqlite::Connection) -> Vec<AgentGoal> {
         }
     };
     for row in rows {
-        let (name, success_count, total_count, rate) = match row {
+        let (name, level, rate) = match row {
             Ok(r) => r,
             Err(e) => {
                 tracing::debug!("check_tool_usage: row error: {e}");
@@ -202,14 +205,13 @@ pub(super) fn check_tool_usage(conn: &rusqlite::Connection) -> Vec<AgentGoal> {
                 probability_of_success: 0.0,
                 title: format!("Improve tool usage: {name}"),
                 description: format!(
-                    "Capability \"{name}\" has low success rate ({:.1}% over {} executions, {} successful).\nSelf-improvement analysis suggests this tool-related capability needs optimization.",
-                    rate * 100.0,
-                    total_count,
-                    success_count
+                    "Capability \"{name}\" has low success rate ({:.1}%, assessed level: {level}).\nSelf-improvement analysis suggests this tool-related capability needs optimization.",
+                    rate * 100.0
                 ),
                 status: GoalStatus::Discovered,
                 priority: (0.6 + (0.7 - rate) * 0.5) as f32,
                 source: ObjectiveSource::ImprovementTarget,
+                improvement_target: Some(ImprovementTarget::ToolUsage),
                 expected_value: 1.0,
                 risk: 0.3,
                 learning_value: 0.8,
@@ -281,6 +283,7 @@ pub(super) fn check_memory_retrieval(conn: &rusqlite::Connection) -> Vec<AgentGo
             status: GoalStatus::Discovered,
             priority: (0.5 + (0.4 - confidence) * 0.5) as f32,
             source: ObjectiveSource::ImprovementTarget,
+            improvement_target: Some(ImprovementTarget::MemoryRetrieval),
             expected_value: 1.0,
             risk: 0.2,
             learning_value: 0.8,
@@ -355,6 +358,7 @@ pub(super) fn check_memory_organization(conn: &rusqlite::Connection) -> Vec<Agen
             status: GoalStatus::Discovered,
             priority: (0.4 + confidence * 0.3) as f32,
             source: ObjectiveSource::ImprovementTarget,
+            improvement_target: Some(ImprovementTarget::MemoryOrganization),
             expected_value: 1.0,
             risk: 0.1,
             learning_value: 0.6,
@@ -440,6 +444,7 @@ pub(super) fn check_execution_reliability(conn: &rusqlite::Connection) -> Vec<Ag
             status: GoalStatus::Discovered,
             priority: (0.6 + (0.5 - efficiency_score) * 0.4) as f32,
             source: ObjectiveSource::ImprovementTarget,
+            improvement_target: Some(ImprovementTarget::ExecutionReliability),
             expected_value: 1.0,
             risk: 0.4,
             learning_value: 0.9,

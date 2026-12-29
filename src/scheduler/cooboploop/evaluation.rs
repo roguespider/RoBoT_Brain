@@ -362,6 +362,28 @@ impl GoalEvaluator {
         }
     }
 
+    /// Derive the real resource cost and time cost for a goal from the live
+    /// hardware profile and goal.expected_value (§5 / T-COO-41). Single source
+    /// of truth for cost derivation, shared by compute_priority() and
+    /// evaluate(): the priority denominator weights the hardware terms inline,
+    /// while evaluate() reports the full breakdown as EvaluationCriteria.
+    /// HardwareProfile exposes interface names but no bandwidth figures, so
+    /// network_mb carries the interface count; no human-effort signal exists
+    /// in the profile or the goal, so human_hours is 0.0 for autonomous work.
+    fn derive_resource_costs(&self, goal: &AgentGoal) -> (ResourceCost, f32) {
+        let hardware_profile = super::hardware::HardwareDiscovery::new().detect();
+        let profile = hardware_profile.unwrap_or_default();
+        let resource_cost = ResourceCost {
+            cpu_hours: profile.cpu_cores as f32 * 0.5,
+            memory_mb: profile.memory_available_mb as f32,
+            disk_mb: profile.storage_available_gb as f32 * 1000.0,
+            network_mb: profile.network_interfaces.len() as f32,
+            human_hours: 0.0,
+        };
+        let time_cost = (goal.expected_value * 5.0).max(0.1);
+        (resource_cost, time_cost)
+    }
+
     /// Compute priority for a goal using the formula from §A.2.
     pub fn compute_priority(&self, goal: &AgentGoal) -> f32 {
         let value = goal.expected_value;
@@ -461,12 +483,12 @@ impl GoalEvaluator {
 
         // Cost: wire real resource-cost tracking from HardwareProfile (§5 / T-COO-41)
         // Capability assessment now uses compare_capabilities() (§6 / T-COO-42)
-        let hardware_profile = super::hardware::HardwareDiscovery::new().detect();
-        let profile = hardware_profile.unwrap_or_default();
-        let resource_cost_total = (profile.memory_available_mb as f32 / 1024.0)
-            + (profile.storage_available_gb as f32 * 10.0)
-            + (profile.cpu_cores as f32 * 0.5);
-        let time_cost = (goal.expected_value * 5.0).max(0.1);
+        let (resource_cost, time_cost) = self.derive_resource_costs(goal);
+        // Priority denominator weights the hardware-derived terms exactly as
+        // the §A.2 formula requires: memory MB/1024, disk MB/100, cpu hours.
+        let resource_cost_total = resource_cost.memory_mb / 1024.0
+            + resource_cost.disk_mb / 100.0
+            + resource_cost.cpu_hours;
         let cost = if goal.expected_value > 0.0 {
             (goal.expected_value + resource_cost_total + time_cost) * cost_multiplier
         } else {
@@ -522,14 +544,7 @@ impl GoalEvaluator {
             _ => 1.0,
         };
 
-        let resource_cost = ResourceCost {
-            cpu_hours: 1.0,
-            memory_mb: 100.0,
-            disk_mb: 50.0,
-            network_mb: 10.0,
-            human_hours: 0.5,
-        };
-        let total_cost = resource_cost.total();
+        let (resource_cost, time_cost) = self.derive_resource_costs(goal);
 
         EvaluationCriteria {
             goal_id: goal.id.clone(),
@@ -538,7 +553,7 @@ impl GoalEvaluator {
             urgency,
             deadline: goal.deadline,
             resource_cost,
-            time_cost: total_cost,
+            time_cost,
             risk: goal.risk,
             learning_value: goal.learning_value,
             strategic_value,

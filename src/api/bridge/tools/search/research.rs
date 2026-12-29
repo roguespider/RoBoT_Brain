@@ -2,63 +2,63 @@
 // Research pipeline functions: research, quick_research, deep_research, find_error_resolution.
 
 use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
 
 use anyhow::Result;
 
 use crate::agent::decision::{CascadeDeps, ResearchCascade};
 use crate::api::bridge::tools::ToolOutput;
-use crate::database::sqlite::SqliteDatabase;
-use crate::experience::hypothesis::HypothesisEngine;
-use crate::experience::reflection::ReflectionEngine;
-use crate::experience::types::Experience;
-use crate::knowledge::store::KnowledgeStore;
-use crate::knowledge::world_model::store::WorldModel;
-use crate::memory::permanent::PermanentMemory;
+use crate::api::mcp::McpContext;
 use crate::memory::repository::SqliteMemoryRepository;
 use crate::planning::engine::types::Plan;
 use crate::research;
-use crate::scheduler::cooboploop::capability::CapabilityRegistry;
 
-/// Build cascade dependencies from available sources and check if research should proceed.
+/// Build cascade dependencies from the application's shared stores and check
+/// whether research should proceed.
 /// Per research_engine.md Rule 1: "Research is NEVER triggered if any internal source
 /// has confidence >= 0.7. The cascade must run in full order."
 /// Returns `true` if research should proceed (all tiers 1-8 failed), `false` if research
 /// should be skipped because a tier 1-8 internal source can answer the query.
-async fn should_bypass_cascade(database: &Arc<SqliteDatabase>, query: &str) -> bool {
-    let permanent_memory = PermanentMemory::new_with_db(10000, database.clone());
-    let knowledge_store = KnowledgeStore::new(10000);
-    let capability_registry = StdMutex::new(CapabilityRegistry::new());
-    let world_model = WorldModel::new();
-    let reflection_engine = ReflectionEngine::new();
-    let hypothesis_engine = HypothesisEngine::new();
+///
+/// The dependencies borrow the live stores held by `McpContext` — the same
+/// instances the knowledge, memory, reflection, world-model and hypothesis MCP
+/// tools read and write — so the cascade observes the application's actual
+/// internal knowledge. Per-call empty stores would make every tier fail
+/// structurally, which is exactly what Rule 1 forbids.
+async fn should_bypass_cascade(context: &McpContext, query: &str) -> bool {
     let current_plan: Option<Plan> = None;
-    let latest_experience: Option<Experience> = None;
 
     let deps = CascadeDeps {
-        capability_registry: Some(&capability_registry),
-        knowledge_store: &knowledge_store,
-        latest_experience: latest_experience.as_ref(),
-        reflection_engine: &reflection_engine,
+        // Tier 4 (Skills) has no shared capability registry on the MCP
+        // context; the cascade treats a missing registry as "tier not passed"
+        // and continues through the remaining tiers.
+        capability_registry: None,
+        knowledge_store: &context.knowledge,
+        latest_experience: None,
+        reflection_engine: &context.reflection,
         current_plan: &current_plan,
-        permanent_memory: &permanent_memory,
-        world_model: &world_model,
-        hypothesis_engine: &hypothesis_engine,
+        permanent_memory: &context.permanent_memory,
+        world_model: &context.world_model,
+        hypothesis_engine: &context.hypothesis_engine,
     };
 
     ResearchCascade::should_research(query, &deps).await
 }
 
-/// Build a research pipeline wired to the memory repository.
+/// Build a research pipeline wired to the memory repository and the app's
+/// durable database.
 ///
 /// Validated findings must be durable, not merely constructed (R12), so every
 /// entry point that can run research builds its pipeline through this helper
-/// rather than constructing one directly.
+/// rather than constructing one directly. The database handle activates the
+/// pipeline's Rule 7 experience-persistence branch, so the MCP research path
+/// records experiences durably instead of dropping them.
 #[cfg(feature = "http")]
-fn pipeline_with_memory(database: &Arc<SqliteDatabase>) -> research::pipeline::ResearchPipeline {
+fn pipeline_with_memory(context: &McpContext) -> research::pipeline::ResearchPipeline {
     let providers = research::adapter_registry::all_providers();
-    let repository = Arc::new(SqliteMemoryRepository::new((**database).clone()));
-    research::pipeline::ResearchPipeline::new(providers).with_memory_repository(repository)
+    let repository = Arc::new(SqliteMemoryRepository::new((*context.database).clone()));
+    research::pipeline::ResearchPipeline::new(providers)
+        .with_memory_repository(repository)
+        .with_database(context.database.clone())
 }
 
 /// Render a completed research result as the MCP payload for a research tool.
@@ -95,13 +95,45 @@ fn research_payload(result: &research::ResearchResult, mode: &str) -> ToolOutput
     }))
 }
 
+/// Map a use-case routing chain report to the MCP tool output.
+///
+/// A chain report carries a top-level `"success": false` only when routing
+/// itself failed (unknown chain name, handler unavailable); a successfully
+/// routed chain has no top-level `"success"` key because the MCP layer merges
+/// `success: true` into the payload. Mapping keeps the client-visible contract
+/// honest: a failed chain surfaces as a tool error, never as a silent success.
+#[cfg(feature = "http")]
+fn chain_report(report: serde_json::Value) -> ToolOutput {
+    let routing_failed = report
+        .get("success")
+        .and_then(serde_json::Value::as_bool)
+        .is_some_and(|ok| !ok);
+    if routing_failed {
+        let message = report
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("research chain failed");
+        ToolOutput::error(message)
+    } else {
+        ToolOutput::success(report)
+    }
+}
+
 /// Execute research tool (auto mode)
 pub async fn execute_research(
     input: super::types::ResearchInput,
-    database: &Arc<SqliteDatabase>,
+    context: Arc<McpContext>,
 ) -> Result<ToolOutput> {
     #[cfg(feature = "http")]
     {
+        // Use-case routing chains (research_engine.md L163-186) are explicit
+        // tool sequences: the caller has already chosen which external sources
+        // to route through, so a chain request bypasses the internal-knowledge
+        // cascade and executes its documented steps directly.
+        if let Some(chain_name) = input.chain.as_deref() {
+            let report = research::chains::execute_chain(context, chain_name, &input.query).await;
+            return Ok(chain_report(report));
+        }
         if !research::is_research_ready() {
             return Ok(ToolOutput::error(format!(
                 "research is not available. Request was: {}. {}",
@@ -111,17 +143,31 @@ pub async fn execute_research(
         }
         // 9-tier confidence cascade check (Rule 1: research is last resort).
         // If any tier 1-8 internal source can answer the query, skip research.
-        if !should_bypass_cascade(database, &input.query).await {
+        if !should_bypass_cascade(&context, &input.query).await {
             return Ok(ToolOutput::error(format!(
                 "research skipped: internal knowledge suffices for query '{}'",
                 input.query
             )));
         }
-        let pipeline = pipeline_with_memory(database);
-        let result = pipeline
+        let pipeline = pipeline_with_memory(&context);
+        let result = match pipeline
             .run_pipeline(&input.query, research::pipeline::Mode::Auto)
             .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        {
+            Ok(result) => result,
+            Err(e) => {
+                // Rule 6: provider failures return structured errors, never
+                // crash. Surface the failure as an honest tool error result
+                // (success: false) instead of a protocol-level error envelope,
+                // so clients receive a well-shaped failure; the pipeline has
+                // already recorded the Rule 7 experience for this run.
+                tracing::warn!(error = %e, "research pipeline failed");
+                return Ok(ToolOutput::error(format!(
+                    "research failed for query '{}': {}",
+                    input.query, e
+                )));
+            }
+        };
         Ok(research_payload(&result, "auto"))
     }
     #[cfg(not(feature = "http"))]
@@ -136,23 +182,31 @@ pub async fn execute_research(
 /// Execute quick research tool
 pub async fn execute_quick_research(
     input: super::types::QuickResearchInput,
-    database: &Arc<SqliteDatabase>,
+    context: Arc<McpContext>,
 ) -> Result<ToolOutput> {
     #[cfg(feature = "http")]
     {
         // 9-tier confidence cascade check (Rule 1: research is last resort).
-        if !should_bypass_cascade(database, &input.query).await {
+        if !should_bypass_cascade(&context, &input.query).await {
             return Ok(ToolOutput::error(format!(
                 "research skipped: internal knowledge suffices for query '{}'",
                 input.query
             )));
         }
         let quick =
-            research::quick_research::QuickMode::new(Arc::new(pipeline_with_memory(database)));
-        let result = quick
-            .run(&input.query)
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
+            research::quick_research::QuickMode::new(Arc::new(pipeline_with_memory(&context)));
+        let result = match quick.run(&input.query).await {
+            Ok(result) => result,
+            Err(e) => {
+                // Rule 6: honest tool error result on provider failure, not a
+                // protocol-level error envelope (see execute_research).
+                tracing::warn!(error = %e, "quick research pipeline failed");
+                return Ok(ToolOutput::error(format!(
+                    "quick research failed for query '{}': {}",
+                    input.query, e
+                )));
+            }
+        };
         Ok(research_payload(&result, "quick"))
     }
     #[cfg(not(feature = "http"))]
@@ -167,22 +221,30 @@ pub async fn execute_quick_research(
 /// Execute deep research tool
 pub async fn execute_deep_research(
     input: super::types::DeepResearchInput,
-    database: &Arc<SqliteDatabase>,
+    context: Arc<McpContext>,
 ) -> Result<ToolOutput> {
     #[cfg(feature = "http")]
     {
         // 9-tier confidence cascade check (Rule 1: research is last resort).
-        if !should_bypass_cascade(database, &input.query).await {
+        if !should_bypass_cascade(&context, &input.query).await {
             return Ok(ToolOutput::error(format!(
                 "research skipped: internal knowledge suffices for query '{}'",
                 input.query
             )));
         }
-        let deep = research::deep_research::DeepMode::new(Arc::new(pipeline_with_memory(database)));
-        let result = deep
-            .run(&input.query)
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let deep = research::deep_research::DeepMode::new(Arc::new(pipeline_with_memory(&context)));
+        let result = match deep.run(&input.query).await {
+            Ok(result) => result,
+            Err(e) => {
+                // Rule 6: honest tool error result on provider failure, not a
+                // protocol-level error envelope (see execute_research).
+                tracing::warn!(error = %e, "deep research pipeline failed");
+                return Ok(ToolOutput::error(format!(
+                    "deep research failed for query '{}': {}",
+                    input.query, e
+                )));
+            }
+        };
         Ok(research_payload(&result, "deep"))
     }
     #[cfg(not(feature = "http"))]
@@ -197,19 +259,19 @@ pub async fn execute_deep_research(
 /// Execute find error resolution tool
 pub async fn execute_find_error_resolution(
     input: super::types::FindErrorResolutionInput,
-    database: &Arc<SqliteDatabase>,
+    context: Arc<McpContext>,
 ) -> Result<ToolOutput> {
     #[cfg(feature = "http")]
     {
         let query = format!("error resolution for: {}", input.error);
         // 9-tier confidence cascade check (Rule 1: research is last resort).
-        if !should_bypass_cascade(database, &query).await {
+        if !should_bypass_cascade(&context, &query).await {
             return Ok(ToolOutput::error(format!(
                 "research skipped: internal knowledge suffices for error '{}'",
                 input.error
             )));
         }
-        let pipeline = pipeline_with_memory(database);
+        let pipeline = pipeline_with_memory(&context);
         match pipeline
             .run_pipeline(&query, research::pipeline::Mode::Quick)
             .await
@@ -225,13 +287,13 @@ pub async fn execute_find_error_resolution(
                 // Do NOT fabricate a resolution. Returning success here with
                 // "Check logs and retry" tells the LLM that a search happened
                 // and produced a verdict, which invites it to invent a fix.
-                // Propagate the real cause instead (Rule 6, structured errors).
+                // Propagate the real cause as an honest tool error result
+                // (success: false) instead (Rule 6, structured errors).
                 tracing::warn!(error = %e, "error-resolution research pipeline failed");
-                Err(anyhow::anyhow!(
+                Ok(ToolOutput::error(format!(
                     "error-resolution research failed for '{}': {}",
-                    input.error,
-                    e
-                ))
+                    input.error, e
+                )))
             }
         }
     }

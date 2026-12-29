@@ -6,7 +6,7 @@
 //! archived URL or `NoResults` — it never invents an archive link (Rule 3).
 
 use crate::research::errors::ResearchError;
-use crate::research::provider::{SearchProvider, SearchResult, SearchResults, SearchSource};
+use crate::research::provider::{SearchProvider, SearchQuery, SearchResult, SearchResults, SearchSource};
 use serde::Deserialize;
 
 const ENDPOINT: &str = "https://archive.org/wayback/available";
@@ -129,20 +129,20 @@ impl Default for WaybackProvider {
 impl SearchProvider for WaybackProvider {
     fn search(
         &self,
-        query: &str,
+        query: &SearchQuery,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<SearchResults, ResearchError>> + Send>,
     > {
-        let query = query.to_string();
+        let query_text = query.query.clone();
         let provider = WaybackProvider::new();
         Box::pin(async move {
             // A link-rescue lookup is a single-URL question, so it yields at
             // most one result rather than a ranked list.
-            let result = provider.resurrect(&query).await?;
+            let result = provider.resurrect(&query_text).await?;
             Ok(SearchResults {
                 results: vec![result],
                 provider: PROVIDER.to_string(),
-                query,
+                query: query_text,
                 retrieved_at: chrono::Utc::now(),
             })
         })

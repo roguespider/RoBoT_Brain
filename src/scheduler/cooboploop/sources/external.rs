@@ -192,151 +192,159 @@ impl super::ObjectiveSourceProvider for ExternalOpportunitySource {
     /// and User-Agent "RoBoT-Brain/1.0".
     /// GitHub authentication: when GITHUB_TOKEN env var is set, uses the GitHub API
     /// (https://api.github.com/search/issues?q=...) instead of the public search URL.
-    fn discover(&self) -> Vec<AgentGoal> {
-        let mut goals: Vec<AgentGoal> = Vec::new();
-        // Fix 18i: snapshot current objectives once so intake can derive
-        // dependencies and compatibility against real queue state (§3.2).
-        let current_goals = self.current_queue_snapshot();
+    fn discover(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<AgentGoal>> + Send + '_>> {
+        // The discovery body is synchronous (blocking HTTP adapters with
+        // rate-limit sleeps); wrapping it in a boxed future keeps the
+        // provider on the async trait surface without any blocking bridge.
+        Box::pin(async move {
+            let mut goals: Vec<AgentGoal> = Vec::new();
+            // Fix 18i: snapshot current objectives once so intake can derive
+            // dependencies and compatibility against real queue state (§3.2).
+            let current_goals = self.current_queue_snapshot();
 
-        // Deduplication (§17): collect the ids of opportunities already marked
-        // processed in the KnowledgeStore so this cycle skips them instead of
-        // duplicating goal rows. Built once before the adapter loops.
-        let mut processed_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        if let Some(knowledge_store) = &self.knowledge_store {
-            for item in knowledge_store.get_all() {
-                if item
-                    .tags
-                    .iter()
-                    .any(|tag| tag == "external_opportunity_processed")
-                {
-                    processed_ids.insert(item.id.to_string());
+            // Deduplication (§17): collect the ids of opportunities already marked
+            // processed in the KnowledgeStore so this cycle skips them instead of
+            // duplicating goal rows. Built once before the adapter loops.
+            let mut processed_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            if let Some(knowledge_store) = &self.knowledge_store {
+                for item in knowledge_store.get_all() {
+                    if item
+                        .tags
+                        .iter()
+                        .any(|tag| tag == "external_opportunity_processed")
+                    {
+                        processed_ids.insert(item.id.to_string());
+                    }
                 }
             }
-        }
 
-        // Build the shared HTTP client with proper timeouts and User-Agent.
-        #[cfg(feature = "http")]
-        let client = {
-            match crate::scheduler::cooboploop::opportunity::build_http_client() {
-                Some(c) => {
+            // Build the shared HTTP client with proper timeouts and User-Agent.
+            #[cfg(feature = "http")]
+            let client = {
+                match crate::scheduler::cooboploop::opportunity::build_http_client() {
+                    Some(c) => {
+                        tracing::info!(
+                            connect_timeout_ms = 5000,
+                            read_timeout_ms = 10000,
+                            user_agent = "RoBoT-Brain/1.0",
+                            "HTTP client initialized for external opportunity discovery"
+                        );
+                        c
+                    }
+                    None => {
+                        tracing::warn!("Failed to build HTTP client, skipping external discovery");
+                        return goals;
+                    }
+                }
+            };
+
+            // Check if GITHUB_TOKEN is configured and log it
+            #[cfg(feature = "http")]
+            {
+                match std::env::var("GITHUB_TOKEN") {
+                    Ok(token) if !token.is_empty() => {
+                        let prefix_len = 4.min(token.len());
+                        let suffix_start = token.len().saturating_sub(4);
+                        let masked =
+                            format!("{}...{}", &token[..prefix_len], &token[suffix_start..]);
+                        tracing::info!(
+                            github_token_set = true,
+                            masked_token = %masked,
+                            "GitHub API authentication enabled for opportunity discovery"
+                        );
+                    }
+                    Ok(_) => {
+                        tracing::debug!("GITHUB_TOKEN is empty, using public GitHub search");
+                    }
+                    Err(_) => {
+                        tracing::debug!("GITHUB_TOKEN not set, using public GitHub search");
+                    }
+                }
+            }
+
+            #[cfg(feature = "http")]
+            {
+                let adapters: Vec<Box<dyn OpportunityAdapter>> = vec![
+                    Box::new(
+                        FiverrAdapter::new(
+                            "https://www.fiverr.com/search/gigs?query=development".to_string(),
+                        )
+                        .with_http_client(client.clone()),
+                    ),
+                    Box::new(
+                        UpworkAdapter::new(
+                            "https://www.upwork.com/jobs/search?q=development".to_string(),
+                        )
+                        .with_http_client(client.clone()),
+                    ),
+                    Box::new(
+                        GitHubIssuesAdapter::new(
+                            "https://github.com/search?q=bug&type=Issues".to_string(),
+                        )
+                        .with_http_client(client.clone()),
+                    ),
+                ];
+
+                let delay = Duration::from_millis(500);
+
+                for adapter in adapters {
+                    let fetch_started = std::time::Instant::now();
+                    tracing::info!(adapter = adapter.name(), "Fetching external opportunity");
+                    let opportunities = adapter.fetch();
                     tracing::info!(
-                        connect_timeout_ms = 5000,
-                        read_timeout_ms = 10000,
-                        user_agent = "RoBoT-Brain/1.0",
-                        "HTTP client initialized for external opportunity discovery"
+                        adapter = adapter.name(),
+                        count = opportunities.len(),
+                        elapsed_ms = fetch_started.elapsed().as_millis(),
+                        "External opportunity fetch completed"
                     );
-                    c
-                }
-                None => {
-                    tracing::warn!("Failed to build HTTP client, skipping external discovery");
-                    return goals;
+                    for opportunity in opportunities {
+                        if let Some(goal) =
+                            self.process_opportunity(&opportunity, &current_goals, &processed_ids)
+                        {
+                            goals.push(goal);
+                        }
+                    }
+                    // Rate limiting: delay between adapter requests to avoid IP bans
+                    tracing::debug!(
+                        delay_ms = delay.as_millis(),
+                        "Rate limit delay between adapters"
+                    );
+                    thread::sleep(delay);
                 }
             }
-        };
-
-        // Check if GITHUB_TOKEN is configured and log it
-        #[cfg(feature = "http")]
-        {
-            match std::env::var("GITHUB_TOKEN") {
-                Ok(token) if !token.is_empty() => {
-                    let prefix_len = 4.min(token.len());
-                    let suffix_start = token.len().saturating_sub(4);
-                    let masked = format!("{}...{}", &token[..prefix_len], &token[suffix_start..]);
-                    tracing::info!(
-                        github_token_set = true,
-                        masked_token = %masked,
-                        "GitHub API authentication enabled for opportunity discovery"
-                    );
-                }
-                Ok(_) => {
-                    tracing::debug!("GITHUB_TOKEN is empty, using public GitHub search");
-                }
-                Err(_) => {
-                    tracing::debug!("GITHUB_TOKEN not set, using public GitHub search");
-                }
-            }
-        }
-
-        #[cfg(feature = "http")]
-        {
-            let adapters: Vec<Box<dyn OpportunityAdapter>> = vec![
-                Box::new(
-                    FiverrAdapter::new(
+            #[cfg(not(feature = "http"))]
+            {
+                let adapters: Vec<Box<dyn OpportunityAdapter>> = vec![
+                    Box::new(FiverrAdapter::new(
                         "https://www.fiverr.com/search/gigs?query=development".to_string(),
-                    )
-                    .with_http_client(client.clone()),
-                ),
-                Box::new(
-                    UpworkAdapter::new(
+                    )),
+                    Box::new(UpworkAdapter::new(
                         "https://www.upwork.com/jobs/search?q=development".to_string(),
-                    )
-                    .with_http_client(client.clone()),
-                ),
-                Box::new(
-                    GitHubIssuesAdapter::new(
+                    )),
+                    Box::new(GitHubIssuesAdapter::new(
                         "https://github.com/search?q=bug&type=Issues".to_string(),
-                    )
-                    .with_http_client(client.clone()),
-                ),
-            ];
+                    )),
+                ];
 
-            let delay = Duration::from_millis(500);
-
-            for adapter in adapters {
-                let fetch_started = std::time::Instant::now();
-                tracing::info!(adapter = adapter.name(), "Fetching external opportunity");
-                let opportunities = adapter.fetch();
-                tracing::info!(
-                    adapter = adapter.name(),
-                    count = opportunities.len(),
-                    elapsed_ms = fetch_started.elapsed().as_millis(),
-                    "External opportunity fetch completed"
-                );
-                for opportunity in opportunities {
-                    if let Some(goal) =
-                        self.process_opportunity(&opportunity, &current_goals, &processed_ids)
-                    {
-                        goals.push(goal);
-                    }
-                }
-                // Rate limiting: delay between adapter requests to avoid IP bans
-                tracing::debug!(
-                    delay_ms = delay.as_millis(),
-                    "Rate limit delay between adapters"
-                );
-                thread::sleep(delay);
-            }
-        }
-        #[cfg(not(feature = "http"))]
-        {
-            let adapters: Vec<Box<dyn OpportunityAdapter>> = vec![
-                Box::new(FiverrAdapter::new(
-                    "https://www.fiverr.com/search/gigs?query=development".to_string(),
-                )),
-                Box::new(UpworkAdapter::new(
-                    "https://www.upwork.com/jobs/search?q=development".to_string(),
-                )),
-                Box::new(GitHubIssuesAdapter::new(
-                    "https://github.com/search?q=bug&type=Issues".to_string(),
-                )),
-            ];
-
-            for adapter in adapters {
-                for opportunity in adapter.fetch() {
-                    if let Some(goal) =
-                        self.process_opportunity(&opportunity, &current_goals, &processed_ids)
-                    {
-                        goals.push(goal);
+                for adapter in adapters {
+                    for opportunity in adapter.fetch() {
+                        if let Some(goal) =
+                            self.process_opportunity(&opportunity, &current_goals, &processed_ids)
+                        {
+                            goals.push(goal);
+                        }
                     }
                 }
             }
-        }
 
-        if goals.is_empty() {
-            // No live feeds returned data; return empty rather than fabricated placeholder.
-            // Per CoObOpLoop.md §3: only genuinely detected objectives SHALL enter the queue.
-        }
-        goals
+            // No live feeds returned data: return empty rather than a fabricated
+            // placeholder (CoObOpLoop.md §3: only genuinely detected objectives
+            // SHALL enter the queue).
+            goals
+        })
     }
 
     fn name(&self) -> &str {

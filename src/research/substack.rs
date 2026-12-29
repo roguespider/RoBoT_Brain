@@ -6,7 +6,7 @@
 //! contributes nothing rather than a fabricated entry (Rule 3 "Source Provenance").
 
 use crate::research::errors::ResearchError;
-use crate::research::provider::{SearchProvider, SearchResult, SearchResults, SearchSource};
+use crate::research::provider::{SearchProvider, SearchQuery, SearchResult, SearchResults, SearchSource};
 
 const PROVIDER: &str = "substack";
 
@@ -164,18 +164,19 @@ impl Default for SubstackProvider {
 impl SearchProvider for SubstackProvider {
     fn search(
         &self,
-        query: &str,
+        query: &SearchQuery,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<SearchResults, ResearchError>> + Send>,
     > {
-        let query = query.to_string();
+        let query_text = query.query.clone();
+        let max_results = query.max_results.clamp(1, 20);
         let provider = SubstackProvider::new();
         Box::pin(async move {
-            let results = provider.fetch(&query, 20).await?;
+            let results = provider.fetch(&query_text, max_results).await?;
             Ok(SearchResults {
                 results,
                 provider: PROVIDER.to_string(),
-                query,
+                query: query_text,
                 retrieved_at: chrono::Utc::now(),
             })
         })

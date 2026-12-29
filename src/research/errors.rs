@@ -70,17 +70,28 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Await a future with a bounded timeout, mapping expiry to `ResearchError::Timeout`.
 ///
 /// This is the general-purpose timeout helper for callers that hold a future of
-/// their own rather than a pipeline run.
-pub async fn with_timeout<F, T>(fut: F, dur: std::time::Duration) -> Result<T, ResearchError>
+/// their own rather than a pipeline run. The caller supplies the query text so
+/// the resulting `Timeout` error carries the query that actually expired
+/// instead of a placeholder.
+pub async fn with_timeout<F, T>(
+    query: impl Into<String>,
+    fut: F,
+    dur: std::time::Duration,
+) -> Result<T, ResearchError>
 where
     F: std::future::Future<Output = T>,
 {
-    tokio::time::timeout(dur, fut)
-        .await
-        .map_err(|_| ResearchError::Timeout {
-            query: "timeout".to_string(),
-            elapsed: dur,
-        })
+    let query = query.into();
+    match tokio::time::timeout(dur, fut).await {
+        Ok(value) => Ok(value),
+        Err(elapsed) => {
+            tracing::debug!(query = %query, ?elapsed, "Bounded wait expired");
+            Err(ResearchError::Timeout {
+                query,
+                elapsed: dur,
+            })
+        }
+    }
 }
 
 /// Cancellation signal shared between a caller and a running research operation.

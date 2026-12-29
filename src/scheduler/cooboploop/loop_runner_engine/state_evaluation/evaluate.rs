@@ -58,8 +58,28 @@ pub fn evaluate_current_state(runner: &mut LoopRunner) {
     runner.idle_state.knowledge_gaps_count =
         u32::try_from(runner.post_task_evaluation.knowledge_gaps.len()).unwrap_or(u32::MAX);
     runner.idle_state.relevant_capability_gaps = !capability_gaps.is_empty();
-    // External opportunities: check if any strategic objectives are pending.
-    runner.idle_state.external_opportunities_available = !strategic_objectives.is_empty();
+    // External opportunities: the real external-opportunity backlog from the
+    // opportunity store's pending rows (same source observe_state uses for
+    // opportunity_count). Strategic objectives feed LongTermPlanning through
+    // evaluate_useful_work above; they are not external opportunities.
+    let pending_opportunity_count = match runner.opportunity_store.as_ref() {
+        Some(store) => {
+            let guard = store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match guard.load_pending() {
+                Ok(items) => items.len(),
+                Err(error) => {
+                    tracing::warn!(
+                        "evaluate_current_state: failed to load pending opportunities: {error}"
+                    );
+                    0
+                }
+            }
+        }
+        None => 0,
+    };
+    runner.idle_state.external_opportunities_available = pending_opportunity_count > 0;
 
     // Use the documented 6-input conjunction (should_wait) as the decision point.
     if runner.idle_state.should_wait() {

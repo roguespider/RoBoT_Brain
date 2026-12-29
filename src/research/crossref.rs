@@ -6,7 +6,9 @@
 //! citation resolves to the publisher record it claims (Rule 3).
 
 use crate::research::errors::ResearchError;
-use crate::research::provider::{SearchProvider, SearchResult, SearchResults, SearchSource};
+use crate::research::provider::{
+    SearchProvider, SearchQuery, SearchResult, SearchResults, SearchSource,
+};
 use serde::Deserialize;
 
 const ENDPOINT: &str = "https://api.crossref.org/works";
@@ -42,18 +44,22 @@ struct CrossrefItem {
     is_referenced_by_count: Option<u32>,
 }
 
+/// Shared Crossref author shape. `pub(crate)` so the sibling
+/// `format_citations` adapter reuses this one definition instead of
+/// declaring a duplicate.
 #[derive(Debug, Deserialize)]
-struct CrossrefAuthor {
+pub(crate) struct CrossrefAuthor {
     #[serde(default)]
-    family: Option<String>,
+    pub(crate) family: Option<String>,
     #[serde(default)]
-    given: Option<String>,
+    pub(crate) given: Option<String>,
 }
 
+/// Shared Crossref date shape (`pub(crate)`, see `CrossrefAuthor`).
 #[derive(Debug, Deserialize)]
-struct CrossrefDate {
+pub(crate) struct CrossrefDate {
     #[serde(default)]
-    date_parts: Vec<Vec<i64>>,
+    pub(crate) date_parts: Vec<Vec<i64>>,
 }
 
 /// Render an author's name, preferring the family name Crossref guarantees.
@@ -229,18 +235,19 @@ impl Default for CrossrefProvider {
 impl SearchProvider for CrossrefProvider {
     fn search(
         &self,
-        query: &str,
+        query: &SearchQuery,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<SearchResults, ResearchError>> + Send>,
     > {
-        let query = query.to_string();
+        let query_text = query.query.clone();
+        let max_results = query.max_results.clamp(1, 20);
         let provider = CrossrefProvider::new();
         Box::pin(async move {
-            let results = provider.fetch(&query, 20).await?;
+            let results = provider.fetch(&query_text, max_results).await?;
             Ok(SearchResults {
                 results,
                 provider: PROVIDER.to_string(),
-                query,
+                query: query_text,
                 retrieved_at: chrono::Utc::now(),
             })
         })

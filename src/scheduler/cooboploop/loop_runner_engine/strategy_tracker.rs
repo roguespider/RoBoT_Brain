@@ -6,6 +6,9 @@
 //! strategies from learning feedback and power strategy recommendations.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use super::super::research::{PersistenceTarget, ResearchManager, ResearchTrigger};
 
 /// Category of a strategy, used for organized tracking and filtering.
 /// Per CoObOpLoop.md §15: strategies are classified by their domain of application.
@@ -86,6 +89,11 @@ pub struct StrategyTracker {
     reinforced: HashMap<String, StrategyEntry>,
     /// Strategies to avoid, keyed by strategy text.
     avoided: HashMap<String, StrategyEntry>,
+    /// Shared research manager that receives MultipleSolutions research
+    /// objectives when competing strategies are detected (Fix 5 / spec §11:
+    /// research as a first-class objective). None keeps the tracker
+    /// standalone: recommendations still work, but no research is raised.
+    research_manager: Option<Arc<Mutex<ResearchManager>>>,
 }
 
 impl StrategyTracker {
@@ -93,6 +101,68 @@ impl StrategyTracker {
         Self {
             reinforced: HashMap::new(),
             avoided: HashMap::new(),
+            research_manager: None,
+        }
+    }
+
+    /// Wire the shared research manager that receives the research objectives
+    /// raised by competing-strategy detection (Fix 5 / spec §11). Without a
+    /// manager the tracker still records and recommends strategies, but
+    /// MultipleSolutions research objectives are not raised.
+    pub fn set_research_manager(&mut self, manager: Arc<Mutex<ResearchManager>>) {
+        self.research_manager = Some(manager);
+    }
+
+    /// Fix 5 (spec §11): raise a MultipleSolutions research objective when two
+    /// or more distinct reinforced strategies have accumulated for the same
+    /// category (domain). Competing solutions for one domain mean the system
+    /// has not yet determined which approach works best — exactly what §11
+    /// research exists to resolve. ResearchManager dedupes by topic, so
+    /// repeat detection is a no-op rather than churn.
+    fn emit_multiple_solutions_objectives(&self) {
+        let Some(manager) = self.research_manager.as_ref() else {
+            return;
+        };
+        // Group the reinforced (active) strategies by their category/domain.
+        let mut by_domain: HashMap<&str, Vec<&str>> = HashMap::new();
+        for entry in self.reinforced.values() {
+            let domain = entry.category.as_str();
+            let key = if domain.is_empty() {
+                "unclassified"
+            } else {
+                domain
+            };
+            by_domain
+                .entry(key)
+                .or_default()
+                .push(entry.strategy.as_str());
+        }
+        for (domain, strategies) in by_domain {
+            if strategies.len() < 2 {
+                continue;
+            }
+            let topic = format!("multiple-solutions:{}", domain);
+            let expected_knowledge = format!(
+                "Research needed to select or consolidate among {} distinct reinforced strategies competing in the '{}' domain: {}",
+                strategies.len(),
+                domain,
+                strategies.join("; ")
+            );
+            let mut guard = match manager.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.create_objective(
+                topic,
+                ResearchTrigger::MultipleSolutions,
+                PersistenceTarget::Both,
+                expected_knowledge,
+            );
+            tracing::debug!(
+                domain = domain,
+                competing_strategies = strategies.len(),
+                "MultipleSolutions research objective raised for competing strategies"
+            );
         }
     }
 
@@ -126,6 +196,10 @@ impl StrategyTracker {
             entry.usage_count += 1;
             entry.last_used = Some(now);
         }
+        // Fix 5: detection point for competing strategies — absorbed
+        // refinements may have pushed distinct reinforced strategies past one
+        // per category, which raises the MultipleSolutions research objective.
+        self.emit_multiple_solutions_objectives();
     }
 
     /// Parse a refinement string into (category, direction, strategy_text).

@@ -14,12 +14,20 @@
 #[cfg(feature = "http")]
 use crate::research::errors::ResearchError;
 #[cfg(feature = "http")]
-use crate::research::provider::{SearchProvider, SearchResult, SearchResults, SearchSource};
+use crate::research::provider::{
+    SearchProvider, SearchQuery, SearchResult, SearchResults, SearchSource,
+};
 #[cfg(feature = "http")]
 use scraper::{Html, Selector};
 
 #[cfg(feature = "http")]
 const ENDPOINT: &str = "https://html.duckduckgo.com/html/";
+
+/// Hard ceiling on raw DuckDuckGo results (research_engine.md R15 context
+/// protection). The scraped page is uncapped, so the adapter bounds it here;
+/// a caller asking for more receives at most this many rows.
+#[cfg(feature = "http")]
+const DDG_MAX_RESULTS: usize = 10;
 
 #[cfg(feature = "http")]
 pub struct DuckDuckGoProvider {
@@ -95,13 +103,18 @@ impl DuckDuckGoProvider {
                 .next()
                 .map(|node| collapse_whitespace(&node.text().collect::<String>()))
                 .unwrap_or_default();
-            results.push(SearchResult {
-                title,
-                url,
-                snippet,
-                relevance: 0.5,
-                source: SearchSource::Web,
-            });
+            // Every adapter routes provider data through sanitize::build_result
+            // so title and snippet receive the sanitization pass, the
+            // character budget and the truncation marker (Rule 9, R15). The
+            // flat relevance keeps the endpoint's own ordering: a stable sort
+            // over equal scores preserves insertion order.
+            results.push(crate::research::sanitize::build_result(
+                &title,
+                &url,
+                &snippet,
+                0.5,
+                SearchSource::Web,
+            ));
         }
         results
     }
@@ -117,7 +130,12 @@ fn resolve_result_url(href: &str) -> Option<String> {
     let raw = match href.split_once("uddg=") {
         Some((_, encoded)) => urlencoding::decode(encoded)
             .map(|decoded| decoded.into_owned())
-            .unwrap_or_else(|_| encoded.to_string()),
+            .unwrap_or_else(|e| {
+                tracing::debug!(
+                    "failed to percent-decode DuckDuckGo redirect target; using raw value: {e}"
+                );
+                encoded.to_string()
+            }),
         None => href.to_string(),
     };
     let trimmed = raw.trim();
@@ -142,14 +160,30 @@ fn collapse_whitespace(input: &str) -> String {
 impl SearchProvider for DuckDuckGoProvider {
     fn search(
         &self,
-        query: &str,
+        query: &SearchQuery,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<SearchResults, ResearchError>> + Send>,
     > {
         let client = self.client.clone();
-        let query = query.to_string();
+        let query_text = query.query.clone();
+        // Enforce the caller's result ceiling and the adapter's hard cap.
+        let max_results = query.max_results.clamp(1, DDG_MAX_RESULTS);
+        let region = query.region.clone();
+        let language = query.language.clone();
         Box::pin(async move {
-            let url = format!("{ENDPOINT}?q={}", urlencoding::encode(&query));
+            let mut url = format!("{ENDPOINT}?q={}", urlencoding::encode(&query_text));
+            // The no-JavaScript endpoint exposes a region filter through the
+            // `kl` parameter; it has no language parameter, so a language-only
+            // filter is left to the caller's provider choice rather than
+            // fabricated into a parameter the endpoint does not accept.
+            if let Some(region) = region {
+                let kl = match language {
+                    Some(language) => format!("{region}-{language}"),
+                    None => region,
+                };
+                url.push_str("&kl=");
+                url.push_str(&urlencoding::encode(&kl));
+            }
             let resp = client
                 .get(&url)
                 .send()
@@ -171,7 +205,10 @@ impl SearchProvider for DuckDuckGoProvider {
                     provider: "duckduckgo".into(),
                     message: e.to_string(),
                 })?;
-            let results = Self::parse_results(&html);
+            let mut results = Self::parse_results(&html);
+            // Cap the raw result list at the caller's ceiling (and the hard
+            // ceiling) before anything else consumes it (R15).
+            results.truncate(max_results);
             if results.is_empty() {
                 // DuckDuckGo answers a challenged or rate-limited request with a
                 // page that contains no result entries. Reporting `NoResults`
@@ -180,14 +217,14 @@ impl SearchProvider for DuckDuckGoProvider {
                 // treating this as "the web has nothing on the subject".
                 return Err(ResearchError::NoResults {
                     query: format!(
-                        "{query} (duckduckgo returned no parseable results; the endpoint may be rate-limiting this client)"
+                        "{query_text} (duckduckgo returned no parseable results; the endpoint may be rate-limiting this client)"
                     ),
                 });
             }
             Ok(SearchResults {
                 results,
                 provider: "duckduckgo".to_string(),
-                query,
+                query: query_text,
                 retrieved_at: chrono::Utc::now(),
             })
         })

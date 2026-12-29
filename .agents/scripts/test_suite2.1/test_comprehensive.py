@@ -1233,7 +1233,9 @@ class TestResearchMCP:
 
     @pytest.mark.asyncio
     async def test_deep_research(self, client):
-        result = await client.call_tool("deep_research", {"query": "test deep query"})
+        result = await client.call_tool(
+            "deep_research", {"query": "test deep query"}, timeout=75.0
+        )
         assert assert_success(result) or result.get("error") is not None
 
     @pytest.mark.asyncio

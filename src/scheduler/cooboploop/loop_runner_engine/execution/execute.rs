@@ -5,7 +5,7 @@ use crate::scheduler::cooboploop::queue::AgentGoal;
 
 /// Execute the selected objective through its lifecycle.
 /// Updates capability levels based on execution outcomes per CoObOpLoop.md §6.
-pub fn execute(runner: &mut LoopRunner) {
+pub async fn execute(runner: &mut LoopRunner) {
     runner.current_stage = LoopStage::Execute;
 
     if let Some(ref goal) = runner.selected_goal {
@@ -26,40 +26,25 @@ pub fn execute(runner: &mut LoopRunner) {
             // Try to find a matching skill for this goal and execute it.
             let skill_id = goal.required_capabilities.first().cloned();
             if let Some(sid) = skill_id {
-                // Use the tokio handle from the research manager to block on async execution.
-                let handle = runner.tokio_handle_for_execution();
-                match handle {
-                    Some(h) => {
-                        let exec = std::sync::Arc::clone(executor);
-                        let sid_owned = sid.clone();
-                        let goal_title = goal.title.clone();
-                        // Build an ExecutionContext for the skill invocation.
-                        let context = crate::execution::skills::context::ExecutionContext {
-                            task: goal_title.clone(),
-                            parameters: std::collections::HashMap::new(),
-                            working_memory: std::collections::HashMap::new(),
-                            knowledge_context: Vec::new(),
-                            time_limit_secs: None,
-                        };
-                        // Block on the async skill execution within the tokio runtime.
-                        let result = h
-                            .block_on(async move { exec.execute_skill(&sid_owned, context).await });
-                        match result {
-                            Ok(_) => "completed",
-                            Err(_) => "failed",
-                        }
-                    }
-                    None => {
-                        // No tokio handle available; fall back to capability check.
-                        tracing::debug!(
-                            "execute: no tokio handle for skill execution, using capability fallback"
-                        );
-                        if runner.all_caps_sufficient(goal) {
-                            "completed"
-                        } else {
-                            "failed"
-                        }
-                    }
+                let exec = std::sync::Arc::clone(executor);
+                let sid_owned = sid.clone();
+                let goal_title = goal.title.clone();
+                // Build an ExecutionContext for the skill invocation.
+                let context = crate::execution::skills::context::ExecutionContext {
+                    task: goal_title,
+                    parameters: std::collections::HashMap::new(),
+                    working_memory: std::collections::HashMap::new(),
+                    knowledge_context: Vec::new(),
+                    time_limit_secs: None,
+                };
+                // Await the skill execution directly: `execute` itself runs inside
+                // the runtime context, so no Handle/block_on bridge is needed and
+                // the "Cannot start a runtime from within a runtime" panic class
+                // cannot occur here.
+                let result = exec.execute_skill(&sid_owned, context).await;
+                match result {
+                    Ok(_) => "completed",
+                    Err(_) => "failed",
                 }
             } else {
                 // No required capabilities means no skill to execute; use capability check.

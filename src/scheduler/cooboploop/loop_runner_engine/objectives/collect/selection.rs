@@ -12,6 +12,33 @@ pub fn select_objective(runner: &mut LoopRunner) -> Option<AgentGoal> {
     // Wire GoalEvaluator for priority computation (§5 / T-COO-17 / T-COO-42).
     // Fix 13: Wire mission and registries so mission_boost fires in-loop.
     let mut evaluator = GoalEvaluator::default();
+    // Fix 6: honor the configured priority policy in autonomous selection.
+    // The MCP handler shares its PriorityPolicyRegistry with the LoopRunner,
+    // so cooboploop_set_priority_policy now drives which goal the autonomous
+    // loop selects, instead of only affecting MCP-side evaluation.
+    let configured_policy: Box<dyn crate::scheduler::cooboploop::evaluation::PriorityPolicyTrait> = {
+        let registry_guard = match runner.policy_registry.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        // The registry stores the policy as Box<dyn PriorityPolicyTrait>
+        // (not Clone), so reconstruct the configured policy class from its
+        // Debug name — the same mapping the MCP dispatch path uses.
+        let policy_name = format!("{:?}", registry_guard.current_policy());
+        match policy_name.as_str() {
+            name if name.contains("Conservative") => {
+                Box::new(crate::scheduler::cooboploop::evaluation::ConservativePriorityPolicy)
+            }
+            name if name.contains("Strategic") => {
+                Box::new(crate::scheduler::cooboploop::evaluation::StrategicPolicy)
+            }
+            name if name.contains("Exploration") => {
+                Box::new(crate::scheduler::cooboploop::evaluation::ExplorationPolicy)
+            }
+            _ => Box::new(crate::scheduler::cooboploop::evaluation::DefaultPriorityPolicy),
+        }
+    };
+    evaluator.set_policy(configured_policy);
     evaluator.set_mission(runner.mission().to_string());
     evaluator.set_capability_registry(std::sync::Arc::clone(&runner.capability_registry));
     evaluator.set_strategic_registry(std::sync::Arc::clone(&runner.strategic_registry));
@@ -184,6 +211,31 @@ pub fn select_objective(runner: &mut LoopRunner) -> Option<AgentGoal> {
                     best_priority
                 );
             }
+        }
+        // Record the selection decision (Architecture §27.10
+        // decision_records): which goal the loop selected and why. The
+        // goal id doubles as the correlation ID, linking this record with
+        // the verification-stage record for the same goal.
+        let payload = serde_json::json!({
+            "goal_id": selected.id,
+            "title": selected.title,
+            "computed_priority": best_priority,
+            "queue_depth": queued_goals.len(),
+        });
+        let reasoning = format!(
+            "selected goal '{}' with computed priority {:.2} from {} queued goal(s)",
+            selected.title,
+            best_priority,
+            queued_goals.len()
+        );
+        if let Err(e) = crate::tracing::record_decision(
+            &selected.id,
+            "objective_selection",
+            &reasoning,
+            f64::from(best_priority),
+            payload,
+        ) {
+            tracing::warn!(error = %e, "Failed to record selection decision");
         }
     } else {
         tracing::debug!(

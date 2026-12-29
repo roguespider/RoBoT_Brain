@@ -61,50 +61,54 @@ impl super::ObjectiveSourceProvider for LearningObjectiveSource {
         ObjectiveSource::LearningTarget
     }
 
-    fn discover(&self) -> Vec<AgentGoal> {
+    fn discover(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<AgentGoal>> + Send + '_>> {
         // Analyze experiences for repeated failures, insufficient understanding,
         // repeated human intervention, capability gaps to generate learning objectives.
         // Per CoObOpLoop.md §3.4: RoBoT MAY generate objectives based on identified knowledge gaps.
-        let mut goals = Vec::new();
+        Box::pin(async move {
+            let mut goals = Vec::new();
 
-        // ------------------------------------------------------------------
-        // 1. Repeated failures — "I repeatedly fail when handling X"
-        // ------------------------------------------------------------------
-        let db_path = resolve_db_path();
-        if let Some(failed) = Self::check_repeated_failures(&db_path) {
-            goals.extend(failed);
-        }
-
-        // ------------------------------------------------------------------
-        // 2. Insufficient understanding — "I do not understand this
-        //    dependency sufficiently"
-        // ------------------------------------------------------------------
-        if let Some(ref kstore) = self.knowledge_store
-            && let Some(insufficient) = Self::check_insufficient_understanding(kstore)
-        {
-            // G6 (CoObOpLoop.md §11): insufficient understanding is a
-            // TechnologyInvestigation condition — raise a first-class
-            // research objective (stable topic dedupes across cycles).
-            if !insufficient.is_empty() {
-                self.create_technology_investigation_objective(&insufficient);
+            // ------------------------------------------------------------------
+            // 1. Repeated failures — "I repeatedly fail when handling X"
+            // ------------------------------------------------------------------
+            let db_path = resolve_db_path();
+            if let Some(failed) = Self::check_repeated_failures(&db_path) {
+                goals.extend(failed);
             }
-            goals.extend(insufficient);
-        }
 
-        // ------------------------------------------------------------------
-        // 3. Repeated human intervention — "Three previous tasks required
-        //    human intervention at the same stage"
-        // ------------------------------------------------------------------
-        if let Some(interventions) = Self::check_repeated_human_intervention(&db_path) {
-            goals.extend(interventions);
-        }
+            // ------------------------------------------------------------------
+            // 2. Insufficient understanding — "I do not understand this
+            //    dependency sufficiently"
+            // ------------------------------------------------------------------
+            if let Some(ref kstore) = self.knowledge_store
+                && let Some(insufficient) = Self::check_insufficient_understanding(kstore)
+            {
+                // G6 (CoObOpLoop.md §11): insufficient understanding is a
+                // TechnologyInvestigation condition — raise a first-class
+                // research objective (stable topic dedupes across cycles).
+                if !insufficient.is_empty() {
+                    self.create_technology_investigation_objective(&insufficient);
+                }
+                goals.extend(insufficient);
+            }
 
-        // ------------------------------------------------------------------
-        // 4. Capability gaps (§3.4: capability gaps)
-        // ------------------------------------------------------------------
-        Self::check_capability_gaps(&self.world_model, &mut goals);
+            // ------------------------------------------------------------------
+            // 3. Repeated human intervention — "Three previous tasks required
+            //    human intervention at the same stage"
+            // ------------------------------------------------------------------
+            if let Some(interventions) = Self::check_repeated_human_intervention(&db_path) {
+                goals.extend(interventions);
+            }
 
-        goals
+            // ------------------------------------------------------------------
+            // 4. Capability gaps (§3.4: capability gaps)
+            // ------------------------------------------------------------------
+            Self::check_capability_gaps(&self.world_model, &mut goals).await;
+
+            goals
+        })
     }
 
     fn name(&self) -> &str {
@@ -120,6 +124,38 @@ impl super::ObjectiveSourceProvider for LearningObjectiveSource {
         >,
     ) {
         self.research_manager = manager;
+    }
+
+    /// Retain the shared knowledge store so discover() can detect insufficient
+    /// understanding (§3.4 category 2). The capability registry and objective
+    /// queue are signature-conformant parameters this provider holds no state
+    /// for; they are logged so the injection stays observable.
+    fn inject_shared_refs(
+        &mut self,
+        capability_registry: Option<
+            Arc<std::sync::Mutex<crate::scheduler::cooboploop::capability::CapabilityRegistry>>,
+        >,
+        knowledge_store: Option<Arc<crate::knowledge::store::KnowledgeStore>>,
+        objective_queue: Option<
+            Arc<std::sync::Mutex<crate::scheduler::cooboploop::queue::ObjectiveQueue>>,
+        >,
+    ) {
+        tracing::trace!(
+            capability_registry_shared = capability_registry.is_some(),
+            objective_queue_shared = objective_queue.is_some(),
+            knowledge_store_shared = knowledge_store.is_some(),
+            "LearningObjectiveSource: shared-reference injection observed; knowledge store retained"
+        );
+        self.knowledge_store = knowledge_store;
+    }
+
+    /// Retain the shared world model so discover() can detect capability gaps
+    /// (§3.4 category 4: world-model entities flagged as needing improvement).
+    fn set_world_model(
+        &mut self,
+        world_model: Option<Arc<crate::knowledge::world_model::store::WorldModel>>,
+    ) {
+        self.world_model = world_model;
     }
 }
 
@@ -375,18 +411,18 @@ impl LearningObjectiveSource {
     }
 
     /// Check world model for capability gaps (§3.4: capability gaps).
-    fn check_capability_gaps(
+    /// Awaits the world model's async query directly — no blocking bridge —
+    /// so capability-gap goals materialize in every runtime context instead
+    /// of panicking ("Cannot start a runtime from within a runtime") or
+    /// silently producing nothing.
+    async fn check_capability_gaps(
         world_model: &Option<Arc<crate::knowledge::world_model::store::WorldModel>>,
         goals: &mut Vec<AgentGoal>,
     ) {
-        if let Some(world_model) = world_model
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            let all_entities =
-                handle
-                    .block_on(world_model.entities_of_kind(
-                        crate::knowledge::world_model::types::EntityKind::Object,
-                    ));
+        if let Some(world_model) = world_model {
+            let all_entities = world_model
+                .entities_of_kind(crate::knowledge::world_model::types::EntityKind::Object)
+                .await;
             for entity in all_entities {
                 if let Some(needs_improvement) = entity.properties.get("needs_improvement")
                     && needs_improvement.eq_ignore_ascii_case("true")

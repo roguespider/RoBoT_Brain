@@ -40,7 +40,13 @@ use super::queue::AgentGoal;
 /// Trait for objective source providers.
 pub trait ObjectiveSourceProvider: Send + Sync {
     fn source_type(&self) -> ObjectiveSource;
-    fn discover(&self) -> Vec<AgentGoal>;
+    /// Discover objectives from this source, returning an object-safe boxed
+    /// future (std-only, no async-trait crate). Providers that need to await
+    /// async state (e.g. the world model) do so here instead of bridging
+    /// with `Handle::block_on`, which panics inside a runtime context.
+    fn discover(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<AgentGoal>> + Send + '_>>;
     fn name(&self) -> &str;
 
     /// Inject shared runtime references (Fix 18a / Fix 18i): the shared
@@ -85,6 +91,21 @@ pub trait ObjectiveSourceProvider: Send + Sync {
             provider = self.name(),
             research_manager_shared = manager.is_some(),
             "Objective source research-manager injection"
+        );
+    }
+
+    /// Inject the shared world model (CoObOpLoop.md §3.3 memory-inconsistency
+    /// and §3.4 capability-gap detection). Providers that hold world-model state
+    /// override this to retain the handle; the default logs the injection so the
+    /// call site stays observable.
+    fn set_world_model(
+        &mut self,
+        world_model: Option<std::sync::Arc<crate::knowledge::world_model::store::WorldModel>>,
+    ) {
+        tracing::trace!(
+            provider = self.name(),
+            world_model_shared = world_model.is_some(),
+            "Objective source world-model injection"
         );
     }
 }

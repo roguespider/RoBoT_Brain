@@ -15,6 +15,7 @@ use crate::common::principles::knowledge_graph::{insert_edge, insert_graph};
 use crate::common::principles::trace::record_trace;
 use crate::context::ContextEngine;
 use crate::database::maintenance;
+use crate::experience::ResearchOutcome;
 use crate::experience::types::{ExperienceContext, ExperienceOutcome, ExperienceType, OutcomeKind};
 use crate::prompt::{AssemblyParams, PromptBuilder};
 
@@ -51,7 +52,14 @@ impl AgentLoop {
             Ok(mut guard) => std::mem::take(&mut *guard),
             Err(_) => {
                 tracing::warn!("Context engine lock poisoned; using fresh instance");
-                ContextEngine::default()
+                // Rebuild a wired engine from the shared persistence deps so
+                // the retrieval stages still observe real data on this path.
+                let mut fresh = ContextEngine::default();
+                fresh.wire(
+                    self.deps.persistence.database.clone(),
+                    self.deps.persistence.knowledge_store.clone(),
+                );
+                fresh
             }
         };
         let context_assembly = engine
@@ -240,7 +248,11 @@ impl AgentLoop {
             }
             crate::api::bridge::app::agent::decision::TierResult::AllFailed => {
                 tracing::warn!("All internal source tiers failed — triggering research cascade");
-                if let Some(research_result) = trigger_research_on_failure(&goal.description).await
+                if let Some(research_result) = trigger_research_on_failure(
+                    &goal.description,
+                    Some(self.deps.persistence.database.clone()),
+                )
+                .await
                 {
                     tracing::info!(
                         research_confidence = research_result.confidence,
@@ -249,11 +261,26 @@ impl AgentLoop {
                         research_result.sources.len(),
                         research_result.confidence
                     );
+                    // The promotion gate (research_engine.md Rule 8) requires
+                    // outcome = solved AND confidence >= 0.7. Derive the
+                    // outcome from the research result itself so the gate —
+                    // not caller trust — decides what is promoted.
+                    let outcome = if research_result.confidence >= 0.7
+                        && !research_result.findings.is_empty()
+                        && research_result.contradictions.is_empty()
+                    {
+                        ResearchOutcome::Solved
+                    } else if !research_result.findings.is_empty() {
+                        ResearchOutcome::Partial
+                    } else {
+                        ResearchOutcome::Failed
+                    };
                     let knowledge_store = self.deps.persistence.knowledge_store.clone();
                     let found = crate::knowledge::promote_research_findings(
                         &knowledge_store,
                         &research_result.findings,
                         &goal.description,
+                        outcome,
                     )
                     .await;
                     tracing::info!(

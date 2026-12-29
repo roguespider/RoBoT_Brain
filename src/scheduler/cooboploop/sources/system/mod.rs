@@ -23,17 +23,16 @@ use std::sync::Arc;
 /// System-generated source provider.
 #[derive(Default)]
 pub struct SystemGeneratedSource {
-    /// Optional reference to knowledge store.
+    /// Shared knowledge store reference used for memory-inconsistency
+    /// detection (CoObOpLoop.md §3.3): Contradicts relations recorded via
+    /// the add_knowledge_relation tool surface as SystemTrigger objectives.
     pub knowledge_store: Option<Arc<crate::knowledge::store::KnowledgeStore>>,
-    /// Optional reference to world model.
-    pub world_model: Option<Arc<crate::knowledge::world_model::store::WorldModel>>,
 }
 
 impl SystemGeneratedSource {
     pub fn new() -> Self {
         Self {
             knowledge_store: None,
-            world_model: None,
         }
     }
 }
@@ -43,12 +42,37 @@ impl super::ObjectiveSourceProvider for SystemGeneratedSource {
         ObjectiveSource::SystemTrigger
     }
 
-    fn discover(&self) -> Vec<AgentGoal> {
-        checks::discover()
+    fn discover(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<AgentGoal>> + Send + '_>> {
+        Box::pin(async move { checks::discover(self.knowledge_store.as_deref()) })
     }
 
     fn name(&self) -> &str {
         "system"
+    }
+
+    /// Retain the shared knowledge store so discover() can detect memory
+    /// inconsistencies (Contradicts relations, §3.3). The capability registry
+    /// and objective queue are signature-conformant parameters this provider
+    /// holds no state for; they are logged so the injection stays observable.
+    fn inject_shared_refs(
+        &mut self,
+        capability_registry: Option<
+            Arc<std::sync::Mutex<crate::scheduler::cooboploop::capability::CapabilityRegistry>>,
+        >,
+        knowledge_store: Option<Arc<crate::knowledge::store::KnowledgeStore>>,
+        objective_queue: Option<
+            Arc<std::sync::Mutex<crate::scheduler::cooboploop::queue::ObjectiveQueue>>,
+        >,
+    ) {
+        tracing::trace!(
+            capability_registry_shared = capability_registry.is_some(),
+            objective_queue_shared = objective_queue.is_some(),
+            knowledge_store_shared = knowledge_store.is_some(),
+            "SystemGeneratedSource: shared-reference injection observed; knowledge store retained"
+        );
+        self.knowledge_store = knowledge_store;
     }
 }
 

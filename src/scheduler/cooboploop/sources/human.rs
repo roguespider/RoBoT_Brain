@@ -16,15 +16,12 @@ use std::sync::Arc;
 pub struct HumanInputSource {
     /// Optional reference to knowledge store for discovering objectives from existing data.
     pub knowledge_store: Option<Arc<crate::knowledge::store::KnowledgeStore>>,
-    /// Optional reference to world model for discovering objectives.
-    pub world_model: Option<Arc<crate::knowledge::world_model::store::WorldModel>>,
 }
 
 impl HumanInputSource {
     pub fn new() -> Self {
         Self {
             knowledge_store: None,
-            world_model: None,
         }
     }
 }
@@ -34,7 +31,9 @@ impl super::ObjectiveSourceProvider for HumanInputSource {
         ObjectiveSource::HumanOrigin
     }
 
-    fn discover(&self) -> Vec<AgentGoal> {
+    fn discover(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<AgentGoal>> + Send + '_>> {
         // Discover human objectives per CoObOpLoop.md §3.1:
         // - user requests (via conversation records)
         // - instructions (via conversation records)
@@ -43,45 +42,71 @@ impl super::ObjectiveSourceProvider for HumanInputSource {
         // - maintenance requests (via inspection_issues)
         // - strategic goals (via strategic_objectives)
         // Human objectives receive appropriate priority (0.7-0.9) per system policy.
-        let mut goals = Vec::new();
-        let db_path = resolve_db_path();
+        Box::pin(async move {
+            let mut goals = Vec::new();
+            let db_path = resolve_db_path();
 
-        // Query 1: Active strategic objectives (projects, strategic goals)
-        let conn_opt = rusqlite::Connection::open(&db_path);
-        match conn_opt {
-            Ok(conn) => {
-                // Query active/awaiting strategic objectives (§3.1 — strategic goals, projects)
-                let objectives = query_active_objectives(&conn);
-                goals.extend(objectives);
+            // Query 1: Active strategic objectives (projects, strategic goals)
+            let conn_opt = rusqlite::Connection::open(&db_path);
+            match conn_opt {
+                Ok(conn) => {
+                    // Query active/awaiting strategic objectives (§3.1 — strategic goals, projects)
+                    let objectives = query_active_objectives(&conn);
+                    goals.extend(objectives);
 
-                // Query high/medium inspection issues (§3.1 — maintenance requests)
-                let issues = query_inspection_issues(&conn);
-                goals.extend(issues);
+                    // Query high/medium inspection issues (§3.1 — maintenance requests)
+                    let issues = query_inspection_issues(&conn);
+                    goals.extend(issues);
 
-                // Query conversation records for pending human inputs (§3.1 — user requests, instructions)
-                let conversations = query_pending_conversations(&conn);
-                goals.extend(conversations);
+                    // Query conversation records for pending human inputs (§3.1 — user requests, instructions)
+                    let conversations = query_pending_conversations(&conn);
+                    goals.extend(conversations);
+                }
+                Err(open_err) => {
+                    tracing::debug!(
+                        "HumanInputSource: DB open failed at '{}': {open_err}",
+                        db_path.display()
+                    );
+                }
             }
-            Err(open_err) => {
-                tracing::debug!(
-                    "HumanInputSource: DB open failed at '{}': {open_err}",
-                    db_path.display()
-                );
+
+            // Query 2: Knowledge store corrections/updates (if provided)
+            // §3.1 — corrections from human feedback on existing knowledge
+            if let Some(kstore) = &self.knowledge_store {
+                let corrections = query_knowledge_corrections(kstore);
+                goals.extend(corrections);
             }
-        }
 
-        // Query 2: Knowledge store corrections/updates (if provided)
-        // §3.1 — corrections from human feedback on existing knowledge
-        if let Some(kstore) = &self.knowledge_store {
-            let corrections = query_knowledge_corrections(kstore);
-            goals.extend(corrections);
-        }
-
-        goals
+            goals
+        })
     }
 
     fn name(&self) -> &str {
         "human_input"
+    }
+
+    /// Retain the shared knowledge store so discover() can surface knowledge
+    /// items needing human review/correction (§3.1 — corrections). The
+    /// capability registry and objective queue are signature-conformant
+    /// parameters this provider holds no state for; they are logged so the
+    /// injection stays observable.
+    fn inject_shared_refs(
+        &mut self,
+        capability_registry: Option<
+            Arc<std::sync::Mutex<crate::scheduler::cooboploop::capability::CapabilityRegistry>>,
+        >,
+        knowledge_store: Option<Arc<crate::knowledge::store::KnowledgeStore>>,
+        objective_queue: Option<
+            Arc<std::sync::Mutex<crate::scheduler::cooboploop::queue::ObjectiveQueue>>,
+        >,
+    ) {
+        tracing::trace!(
+            capability_registry_shared = capability_registry.is_some(),
+            objective_queue_shared = objective_queue.is_some(),
+            knowledge_store_shared = knowledge_store.is_some(),
+            "HumanInputSource: shared-reference injection observed; knowledge store retained"
+        );
+        self.knowledge_store = knowledge_store;
     }
 }
 

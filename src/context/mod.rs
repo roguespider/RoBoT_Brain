@@ -194,10 +194,34 @@ impl Default for ContextAssembly {
     }
 }
 
+/// A versioned snapshot of one assembled context (Architecture Chapter 15:
+/// Context Versioning).
+///
+/// Each version records the timestamp, goal state, retrieved memories, and
+/// final items of a single assembly so interrupted work can resume accurately.
+/// The remaining spec fields (active plan, execution progress, unresolved
+/// issues) are owned by the planner and execution subsystems and are not
+/// duplicated here.
+#[derive(Debug, Clone)]
+pub struct ContextVersion {
+    /// 1-based version number within the correlation.
+    pub version: u32,
+    /// Unix timestamp when this snapshot was recorded.
+    pub recorded_at: i64,
+    /// Goal state at snapshot time.
+    pub goal: String,
+    /// Memories retrieved for this snapshot.
+    pub retrieved_memories: Vec<String>,
+    /// Final context items after ranking and compression.
+    pub final_items: Vec<String>,
+}
+
 /// The Context Engine assembles temporary cognitive environments.
 #[derive(Clone, Default)]
 pub struct ContextEngine {
     assemblies: HashMap<String, ContextAssembly>,
+    versions: HashMap<String, Vec<ContextVersion>>,
+    lifecycles: HashMap<String, ContextLifecycle>,
     database: Option<std::sync::Arc<crate::database::sqlite::SqliteDatabase>>,
     knowledge_store: Option<std::sync::Arc<crate::knowledge::KnowledgeStore>>,
 }
@@ -206,6 +230,8 @@ impl ContextEngine {
     pub fn new() -> Self {
         Self {
             assemblies: HashMap::new(),
+            versions: HashMap::new(),
+            lifecycles: HashMap::new(),
             database: None,
             knowledge_store: None,
         }
@@ -231,11 +257,12 @@ impl ContextEngine {
         assembly.add_stage(AssemblyStage::PlannerRequirements);
         let requirements = planner_requirements(goal);
         assembly.add_stage(AssemblyStage::MemoryRetrieval);
-        let memory_results = memory_retrieval(input, budget).await;
+        let memory_results = memory_retrieval(input, budget, self.database.as_deref()).await;
         assembly.add_stage(AssemblyStage::ExperienceRetrieval);
         let experience_results = experience_retrieval(input, budget).await;
         assembly.add_stage(AssemblyStage::KnowledgeRetrieval);
-        let knowledge_results = knowledge_retrieval(input, budget).await;
+        let knowledge_results =
+            knowledge_retrieval(input, budget, self.knowledge_store.as_deref()).await;
         assembly.add_stage(AssemblyStage::ContextRanking);
         let all_items: Vec<String> = memory_results
             .clone()
@@ -270,6 +297,17 @@ impl ContextEngine {
         }
         self.assemblies
             .insert(correlation_id.to_string(), assembly.clone());
+        // Track this correlation's context lifecycle (Architecture Chapter 15):
+        // every assembly advances the lifecycle one stage, and the state is
+        // mirrored to the `context_lifecycle` table so the durable audit trail
+        // records real transitions.
+        self.lifecycles
+            .entry(correlation_id.to_string())
+            .or_insert_with(|| ContextLifecycle::new(correlation_id));
+        if let Some(lifecycle) = self.lifecycles.get_mut(correlation_id) {
+            lifecycle.advance();
+        }
+        self.persist_lifecycle(correlation_id);
         tracing::info!(
             correlation_id = correlation_id,
             keywords = ?keywords,
@@ -280,6 +318,24 @@ impl ContextEngine {
             final_context_size = final_items.len(),
             "Context assembled successfully"
         );
+        // Context Versioning (Architecture Chapter 15): record a snapshot of
+        // this assembly so interrupted work can resume from version history.
+        let version = (self
+            .versions
+            .get(correlation_id)
+            .map(|history| history.len())
+            .unwrap_or(0)
+            + 1) as u32;
+        self.versions
+            .entry(correlation_id.to_string())
+            .or_default()
+            .push(ContextVersion {
+                version,
+                recorded_at: chrono::Utc::now().timestamp(),
+                goal: goal.to_string(),
+                retrieved_memories: memory_results,
+                final_items,
+            });
         assembly
     }
     pub fn get_assembly_mut(&mut self, correlation_id: &str) -> Option<&mut ContextAssembly> {
@@ -287,15 +343,73 @@ impl ContextEngine {
     }
     pub fn dispose_context(&mut self, correlation_id: &str) {
         self.assemblies.remove(correlation_id);
+        self.versions.remove(correlation_id);
+        self.mark_lifecycle_disposed(correlation_id);
     }
     pub fn expire_context(&mut self, correlation_id: &str) -> Option<ContextAssembly> {
-        self.assemblies.remove(correlation_id)
+        self.versions.remove(correlation_id);
+        let expired = self.assemblies.remove(correlation_id);
+        self.mark_lifecycle_disposed(correlation_id);
+        expired
     }
     pub fn archive_context(&self, correlation_id: &str) -> Option<ContextAssembly> {
         self.assemblies.get(correlation_id).cloned()
     }
     pub fn is_expired(&self, correlation_id: &str) -> bool {
         !self.assemblies.contains_key(correlation_id)
+    }
+    /// Get the version history for a correlation (Architecture Chapter 15:
+    /// Context Versioning), oldest first. Empty when no assembly was recorded.
+    pub fn context_versions(&self, correlation_id: &str) -> Vec<ContextVersion> {
+        self.versions
+            .get(correlation_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+    /// Mark one correlation's lifecycle disposed and mirror the state to the
+    /// `context_lifecycle` table (Architecture Chapter 15). Best-effort:
+    /// persistence failures are logged, never fatal.
+    fn mark_lifecycle_disposed(&mut self, correlation_id: &str) {
+        if let Some(lifecycle) = self.lifecycles.get_mut(correlation_id) {
+            lifecycle.dispose();
+        }
+        self.persist_lifecycle(correlation_id);
+    }
+    /// Mirror one correlation's lifecycle state to the `context_lifecycle`
+    /// table (Architecture Chapter 15) so the durable audit trail records
+    /// real context lifecycle transitions. Best-effort: a persistence
+    /// failure is logged, never fatal to the assembly path.
+    fn persist_lifecycle(&self, correlation_id: &str) {
+        let Some(lifecycle) = self.lifecycles.get(correlation_id) else {
+            return;
+        };
+        let Some(database) = self.database.as_ref() else {
+            return;
+        };
+        match database.connection() {
+            Ok(conn) => {
+                if let Err(e) = crate::database::repositories::insert_context_lifecycle(
+                    &conn,
+                    crate::database::repositories::ContextLifecycleParams {
+                        correlation_id: &lifecycle.correlation_id,
+                        stage: lifecycle.stage.label(),
+                        active: lifecycle.active,
+                        completed: lifecycle.completed,
+                        disposed: lifecycle.disposed,
+                        started_at: lifecycle.started_at,
+                        completed_at: lifecycle.completed_at,
+                    },
+                ) {
+                    tracing::warn!("Failed to persist context lifecycle state: {}", e);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Context lifecycle persistence skipped: database connection failed: {}",
+                    e
+                );
+            }
+        }
     }
 }
 
@@ -309,20 +423,20 @@ pub fn wire_lifecycle_integration() {
     );
 }
 
-pub fn wire_context_engine_usage() {
+pub async fn wire_context_engine_usage() {
     let mut engine = ContextEngine::new();
     tracing::debug!("Context engine wired: new engine created");
-    let handle = tokio::runtime::Handle::current();
-    handle.block_on(async {
-        let assembly = engine
-            .assemble_context("test-corr", "test input", "test goal", 100)
-            .await;
-        tracing::debug!(
-            "Context engine assemble_context wired: stages={}, references={:?}",
-            assembly.stages.len(),
-            assembly.references
-        );
-    });
+    // Await the assembly directly: this fn is async, so no Handle/block_on
+    // bridge is needed (that pattern panics in every context — Handle::current()
+    // outside a runtime, block_on inside one).
+    let assembly = engine
+        .assemble_context("test-corr", "test input", "test goal", 100)
+        .await;
+    tracing::debug!(
+        "Context engine assemble_context wired: stages={}, references={:?}",
+        assembly.stages.len(),
+        assembly.references
+    );
     let assembly_mut = engine.get_assembly_mut("test-corr");
     if let Some(a) = assembly_mut.as_ref() {
         tracing::debug!(
@@ -459,14 +573,55 @@ pub fn compress_context(items: &[String], budget: usize) -> Vec<String> {
     selected
 }
 
-pub async fn memory_retrieval(query: &str, budget: usize) -> Vec<String> {
+/// Query the memories table for records matching `query`.
+///
+/// Uses the wired database when provided; otherwise opens the application
+/// database beside the executable (the same file the running server uses).
+/// Failures are logged and yield an empty result so context assembly degrades
+/// gracefully instead of failing (Architecture §6.11).
+fn query_memory_cards(
+    query: &str,
+    budget: usize,
+    database: Option<&crate::database::sqlite::SqliteDatabase>,
+) -> Vec<crate::database::models::MemoryCard> {
+    let opened;
+    let db = match database {
+        Some(db) => db,
+        None => {
+            opened = match crate::database::sqlite::SqliteDatabase::initialize() {
+                Ok(db) => db,
+                Err(e) => {
+                    tracing::warn!(error = %e, "Failed to initialize database for memory retrieval");
+                    return Vec::new();
+                }
+            };
+            &opened
+        }
+    };
+    match db.connection() {
+        Ok(conn) => match crate::database::queries::search_memory(&conn, query, budget) {
+            Ok(cards) => cards,
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to search memories");
+                Vec::new()
+            }
+        },
+        Err(e) => {
+            tracing::warn!(error = %e, "Failed to get database connection");
+            Vec::new()
+        }
+    }
+}
+
+pub async fn memory_retrieval(
+    query: &str,
+    budget: usize,
+    database: Option<&crate::database::sqlite::SqliteDatabase>,
+) -> Vec<String> {
     tracing::debug!("memory retrieval: query={:?} budget={}", query, budget);
-    let permanent = crate::memory::PermanentMemory::new(100);
-    let items = permanent.search(query).await;
-    let results: Vec<String> = items
+    let results: Vec<String> = query_memory_cards(query, budget, database)
         .into_iter()
-        .take(budget)
-        .map(|item| format!("[memory:{}] {}", item.id, item.content))
+        .map(|card| format!("[memory:{}] {}", card.id, card.content))
         .collect();
     tracing::debug!(
         memory_retrieved = results.len(),
@@ -507,25 +662,38 @@ pub async fn experience_retrieval(query: &str, budget: usize) -> Vec<String> {
     output
 }
 
-pub async fn knowledge_retrieval(query: &str, budget: usize) -> Vec<String> {
+pub async fn knowledge_retrieval(
+    query: &str,
+    budget: usize,
+    store: Option<&crate::knowledge::KnowledgeStore>,
+) -> Vec<String> {
     tracing::debug!("knowledge retrieval: query={:?} budget={}", query, budget);
-    let store = crate::knowledge::KnowledgeStore::new(budget);
-    let items = store.get_all();
-    let q = crate::knowledge::KnowledgeQuery {
-        text: Some(query.to_string()),
-        knowledge_type: None,
-        status: None,
-        min_confidence: None,
-        tags: None,
-        mature_only: false,
-        include_related: false,
-        limit: Some(budget),
+    let output: Vec<String> = match store {
+        Some(store) => {
+            let items = store.get_all();
+            let q = crate::knowledge::KnowledgeQuery {
+                text: Some(query.to_string()),
+                knowledge_type: None,
+                status: None,
+                min_confidence: None,
+                tags: None,
+                mature_only: false,
+                include_related: false,
+                limit: Some(budget),
+            };
+            let results = crate::knowledge::apply_query(&items, &q);
+            results
+                .into_iter()
+                .map(|item| format!("[knowledge:{}] {}", item.id, item.statement))
+                .collect()
+        }
+        None => {
+            tracing::warn!(
+                "Knowledge retrieval requested without a wired KnowledgeStore; returning no knowledge items"
+            );
+            Vec::new()
+        }
     };
-    let results = crate::knowledge::apply_query(&items, &q);
-    let output: Vec<String> = results
-        .into_iter()
-        .map(|item| format!("[knowledge:{}] {}", item.id, item.statement))
-        .collect();
     tracing::debug!(
         knowledge_retrieved = output.len(),
         "Context: knowledge retrieval completed"
@@ -545,8 +713,9 @@ pub fn integrate_lifecycle(assembly: &mut ContextAssembly, lifecycle: &mut Conte
 }
 
 /// Active reference to lifecycle stages to prevent dead-code warnings.
-/// Sync wrappers for backward compatibility with retrieval/mod.rs (previously context_engine/).
-/// These mirror the simple sync versions from the old context_engine/ module.
+/// Sync wrappers for backward compatibility with retrieval/mod.rs.
+/// These mirror the simple sync versions from the retired context-engine
+/// duplicate module.
 pub fn memory_retrieval_sync(query: &str, budget: usize) -> Vec<String> {
     tracing::debug!(
         "memory retrieval (sync): query={:?}, budget={}",
@@ -554,25 +723,10 @@ pub fn memory_retrieval_sync(query: &str, budget: usize) -> Vec<String> {
         budget
     );
     // Query real database for memories matching the query
-    match crate::database::sqlite::SqliteDatabase::initialize() {
-        Ok(db) => match db.connection() {
-            Ok(conn) => match crate::database::queries::search_memory(&conn, query, budget) {
-                Ok(memories) => memories.into_iter().map(|m| m.content).collect(),
-                Err(e) => {
-                    tracing::warn!(error = %e, "Failed to search memories");
-                    Vec::new()
-                }
-            },
-            Err(e) => {
-                tracing::warn!(error = %e, "Failed to get database connection");
-                Vec::new()
-            }
-        },
-        Err(e) => {
-            tracing::warn!(error = %e, "Failed to initialize database");
-            Vec::new()
-        }
-    }
+    query_memory_cards(query, budget, None)
+        .into_iter()
+        .map(|card| card.content)
+        .collect()
 }
 
 pub fn experience_retrieval_sync(query: &str, budget: usize) -> Vec<String> {
@@ -616,27 +770,9 @@ pub fn knowledge_retrieval_sync(query: &str, budget: usize) -> Vec<String> {
     );
     // Knowledge is managed by KnowledgeStore which persists to the database.
     // For sync retrieval, we return memories that have been promoted to knowledge.
-    match crate::database::sqlite::SqliteDatabase::initialize() {
-        Ok(db) => match db.connection() {
-            Ok(conn) => match crate::database::queries::search_memory(&conn, query, budget) {
-                Ok(memories) => memories
-                    .into_iter()
-                    .filter(|m| matches!(m.memory_type, crate::database::models::MemoryType::Fact))
-                    .map(|m| m.content)
-                    .collect(),
-                Err(e) => {
-                    tracing::warn!(error = %e, "Failed to search knowledge");
-                    Vec::new()
-                }
-            },
-            Err(e) => {
-                tracing::warn!(error = %e, "Failed to get database connection");
-                Vec::new()
-            }
-        },
-        Err(e) => {
-            tracing::warn!(error = %e, "Failed to initialize database");
-            Vec::new()
-        }
-    }
+    query_memory_cards(query, budget, None)
+        .into_iter()
+        .filter(|card| matches!(card.memory_type, crate::database::models::MemoryType::Fact))
+        .map(|card| card.content)
+        .collect()
 }

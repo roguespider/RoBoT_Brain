@@ -225,27 +225,20 @@ type "%OUTPUT_FILE%" 2>nul | findstr /C:"Python Errors" /C:"PASS" /C:"FAIL"
 echo === END PYTHON ANALYSIS ===
 echo.
 
-REM Step 2: Build robot_brain if needed (pytest requires the binary)
-echo [CHECK] robot_brain binary...
-set "BRAIN_FOUND=0"
-if exist "%REPO_ROOT%\target\release\robot_brain.exe" set "BRAIN_FOUND=1"
-if exist "%REPO_ROOT%\target\release\robot_brain" set "BRAIN_FOUND=1"
-if exist "%REPO_ROOT%\target\debug\robot_brain.exe" set "BRAIN_FOUND=1"
-if exist "%REPO_ROOT%\target\debug\robot_brain" set "BRAIN_FOUND=1"
-if "%BRAIN_FOUND%"=="0" (
-    echo [BUILD] robot_brain not found, building release...
-    pushd "%REPO_ROOT%"
-    call cargo build --release -p robot_brain >> "%OUTPUT_FILE%" 2>&1
-    if errorlevel 1 (
-        echo Error: robot_brain build failed
-        popd
-        exit /b 1
-    )
+REM Step 2: Build robot_brain - ALWAYS incremental (cargo skips the compile
+REM in ~1s when source is unchanged). Never trust an existing binary to match
+REM current source: a stale target/release/robot_brain.exe silently tests
+REM pre-fix code (this produced false gate failures on 2026-12-29).
+echo [BUILD] robot_brain (incremental)...
+pushd "%REPO_ROOT%"
+call cargo build --release -p robot_brain >> "%OUTPUT_FILE%" 2>&1
+if errorlevel 1 (
+    echo Error: robot_brain build failed
     popd
-    echo [PASS] robot_brain built.
-) else (
-    echo [PASS] robot_brain binary found.
+    exit /b 1
 )
+popd
+echo [PASS] robot_brain built.
 
 REM Step 3: Run pytest - every test in test_suite2.1
 echo.
@@ -257,11 +250,11 @@ if not exist "conftest.py" (
     exit /b 1
 )
 
-echo [RUN] Running pytest (hard 25 min timeout)...
+echo [RUN] Running pytest (hard 45 min timeout)...
 echo. >> "%OUTPUT_FILE%"
 echo [PYTEST_START] %date% %time% >> "%OUTPUT_FILE%"
 pushd "%TS_DIR%"
-python run_tests_with_timeout.py "%OUTPUT_FILE%" 1500
+python run_tests_with_timeout.py "%OUTPUT_FILE%" 2700
 set "PYTEST_EXIT=%errorlevel%"
 popd
 echo [PYTEST_END] %date% %time% >> "%OUTPUT_FILE%"

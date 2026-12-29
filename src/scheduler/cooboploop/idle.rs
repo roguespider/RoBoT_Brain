@@ -205,11 +205,16 @@ impl IdleState {
             return (Vec::new(), None);
         }
 
-        // Reset counter after reevaluation
-        self.seconds_since_activity = 0;
-
-        // Evaluate for useful work per §9 categories
+        // Evaluate for useful work per §9 categories BEFORE resetting the
+        // counter: the MemoryMaintenance / HardwareEvaluation /
+        // EnvironmentalObservation checks inside evaluate_useful_work compare
+        // seconds_since_activity against reevaluation_interval_secs, so
+        // resetting first pinned them at 0 and they could never fire.
         let (work, inactivity) = self.evaluate_useful_work(strategic_objectives);
+
+        // Reset the counter only after evaluation so the next interval window
+        // starts from zero (periodic reevaluation, §9-10).
+        self.seconds_since_activity = 0;
 
         // Record deliberate inactivity if no useful work
         if work.is_empty() {

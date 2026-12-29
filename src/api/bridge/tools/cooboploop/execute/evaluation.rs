@@ -10,14 +10,13 @@ use crate::scheduler::cooboploop::queue::{AgentGoal, ObjectiveQueue};
 pub async fn execute_cooboploop_run_source_discovery(
     input: CooboploopRunSourceDiscoveryInput,
     objective_source_registry: &std::sync::Arc<
-        std::sync::Mutex<crate::scheduler::cooboploop::sources::ObjectiveSourceRegistry>,
+        tokio::sync::Mutex<crate::scheduler::cooboploop::sources::ObjectiveSourceRegistry>,
     >,
 ) -> ToolOutput {
-    let registry = match objective_source_registry.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    let discovered = registry.discover_all();
+    // The async lock's guard is Send, so holding it across the discovery await
+    // keeps this tool's future Send (the MCP server spawns tool futures).
+    let registry = objective_source_registry.lock().await;
+    let discovered = registry.discover_all().await;
     let filtered: Vec<AgentGoal> = if let Some(ref filter) = input.source_type {
         discovered
             .into_iter()

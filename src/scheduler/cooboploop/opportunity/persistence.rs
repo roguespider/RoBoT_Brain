@@ -148,7 +148,10 @@ impl OpportunityResultStore {
     /// value ratio, risk score) with `IntakeDecision::Defer` (pending rows
     /// are deferred by construction). Fields the table does not persist
     /// (title, required capabilities, full assessments) fall back to empty
-    /// or zero values, and the opportunity title falls back to the id.
+    /// values, and the opportunity title falls back to the id. The
+    /// non-persisted evaluation columns are restored as honest non-zero
+    /// floors so an opportunity approved after a restart cannot starve in
+    /// select_objective's priority gate.
     pub fn load_pending(&self) -> Result<Vec<IntakeResult>, String> {
         let mut stmt = self
             .conn
@@ -165,6 +168,18 @@ impl OpportunityResultStore {
                 let reason: Option<String> = row.get(2)?;
                 let value_ratio: Option<f64> = row.get(3)?;
                 let risk_score: Option<f64> = row.get(4)?;
+                // The audit table does not persist expected_value or
+                // learning_value; restoring zeros would starve approved goals
+                // (compute_priority multiplies both into the raw score, and
+                // select_objective requires adjusted_priority > best_priority
+                // starting at 0.0). Restore honest floors: expected_value
+                // derived from the persisted value_ratio (1.0 fallback,
+                // matching estimate()'s floor for a requirement-free
+                // opportunity), learning_value at the 0.1 floor documented
+                // in intake.rs.
+                let restored_expected_value = value_ratio
+                    .filter(|ratio| *ratio > 0.0)
+                    .map_or(1.0, |ratio| ratio as f32);
                 Ok(IntakeResult {
                     opportunity: Opportunity {
                         id: opportunity_id.clone(),
@@ -173,7 +188,7 @@ impl OpportunityResultStore {
                         requirements: Vec::new(),
                         expected_effort: 0.0,
                         required_capabilities: Vec::new(),
-                        expected_value: 0.0,
+                        expected_value: restored_expected_value,
                         deadline: None,
                     },
                     capability_comparison: CapabilityComparison {
@@ -197,7 +212,7 @@ impl OpportunityResultStore {
                         acceptable: false,
                     },
                     value_assessment: ValueAssessment {
-                        expected_value: 0.0,
+                        expected_value: restored_expected_value,
                         expected_effort: 0.0,
                         value_ratio: value_ratio.unwrap_or_default() as f32,
                         worthwhile: false,
@@ -206,10 +221,12 @@ impl OpportunityResultStore {
                     reason: reason.unwrap_or_default(),
                     compatibility: 1.0,
                     // The intake audit table does not persist the evaluation
-                    // columns; restored rows fall back to zero (same pattern as
-                    // the other non-persisted fields above).
+                    // columns; probability_of_success stays zero because
+                    // compute_priority derives success from risk and capability
+                    // readiness rather than this field, while learning_value
+                    // uses the 0.1 starvation floor documented in intake.rs.
                     probability_of_success: 0.0,
-                    learning_value: 0.0,
+                    learning_value: 0.1,
                     opportunity_id,
                 })
             })

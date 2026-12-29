@@ -88,9 +88,13 @@ pub async fn execute_web_extract(input: super::types::WebExtractInput) -> Result
         // The extraction deadline is enforced here so a slow page cannot hold
         // the tool open past its budget (R9 Rule 5).
         let extraction = jina.extract(&input.url);
-        let text = research::errors::with_timeout(extraction, std::time::Duration::from_secs(30))
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))??;
+        let text = research::errors::with_timeout(
+            input.url.clone(),
+            extraction,
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", e))??;
         // Extracted page text is untrusted web data and is framed as such
         // before it crosses the MCP boundary (Rule 9).
         let (content, truncated) = research::sanitize::truncate_with_marker(

@@ -5,7 +5,7 @@
 //! so the underlying fault is not lost behind an opaque "all providers failed".
 
 use crate::research::errors::ResearchError;
-use crate::research::provider::{SearchProvider, SearchResults};
+use crate::research::provider::{SearchProvider, SearchQuery, SearchResults, SearchSource};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,8 +36,22 @@ pub async fn try_providers(
     let mut failures: Vec<String> = Vec::new();
     let mut empty_responses: Vec<String> = Vec::new();
 
+    // The dispatch path bounds the query once so every provider in the chain
+    // receives the same source type and result ceiling, and routes by source:
+    // only providers whose `supports()` accepts the requested source are
+    // queried (research_engine.md R4, provider-agnostic dispatch).
+    let search_query = SearchQuery::new(query, SearchSource::Web, SearchQuery::DEFAULT_MAX_RESULTS);
+
     for provider in providers {
-        match provider.search(query).await {
+        if !provider.supports(search_query.source.clone()) {
+            failures.push(format!(
+                "{}: does not support source {:?}",
+                provider.name(),
+                search_query.source
+            ));
+            continue;
+        }
+        match provider.search(&search_query).await {
             Ok(results) if !results.results.is_empty() => return Ok(results),
             Ok(_) => empty_responses.push(provider.name().to_string()),
             Err(e) => failures.push(format!("{}: {e}", provider.name())),

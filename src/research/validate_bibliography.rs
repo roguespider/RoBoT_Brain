@@ -6,7 +6,7 @@
 //! (Rule 3, Rule 6 "Graceful Degradation").
 
 use crate::research::errors::ResearchError;
-use crate::research::provider::{SearchProvider, SearchResults, SearchSource};
+use crate::research::provider::{SearchProvider, SearchQuery, SearchResults, SearchSource};
 use serde_json::Value;
 
 const PROVIDER: &str = "validate_bibliography";
@@ -152,11 +152,11 @@ impl Default for ValidateBibliographyProvider {
 impl SearchProvider for ValidateBibliographyProvider {
     fn search(
         &self,
-        query: &str,
+        query: &SearchQuery,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<SearchResults, ResearchError>> + Send>,
     > {
-        let query = query.to_string();
+        let query_text = query.query.clone();
         Box::pin(async move {
             // The adapter takes a structured bibliography rather than a query
             // string, so the trait path reports that plainly instead of
@@ -164,7 +164,7 @@ impl SearchProvider for ValidateBibliographyProvider {
             Err(ResearchError::ProviderError {
                 provider: PROVIDER.to_string(),
                 message: format!(
-                    "validate_bibliography takes a bibliography argument, not a free-text query (received: {query})"
+                    "validate_bibliography takes a bibliography argument, not a free-text query (received: {query_text})"
                 ),
             })
         })

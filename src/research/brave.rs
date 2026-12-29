@@ -6,7 +6,9 @@
 //! moves to it only when it can actually answer (R14, Rule 6).
 
 use crate::research::errors::ResearchError;
-use crate::research::provider::{SearchProvider, SearchResult, SearchResults, SearchSource};
+use crate::research::provider::{
+    SearchProvider, SearchQuery, SearchResult, SearchResults, SearchSource,
+};
 
 const ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
 const PROVIDER: &str = "brave";
@@ -32,12 +34,16 @@ impl Default for BraveProvider {
 impl SearchProvider for BraveProvider {
     fn search(
         &self,
-        query: &str,
+        query: &SearchQuery,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<SearchResults, ResearchError>> + Send>,
     > {
-        let query = query.to_string();
+        let query_text = query.query.clone();
+        // Enforce the caller's result ceiling against this adapter's own bound.
+        let max_results = query.max_results.clamp(1, 10);
         let api_key = self.api_key.clone();
+        let region = query.region.clone();
+        let language = query.language.clone();
         Box::pin(async move {
             let Some(api_key) = api_key else {
                 return Err(ResearchError::ProviderUnavailable {
@@ -45,7 +51,21 @@ impl SearchProvider for BraveProvider {
                 });
             };
 
-            let url = format!("{ENDPOINT}?q={}&count=10", urlencoding::encode(&query));
+            let mut url = format!(
+                "{ENDPOINT}?q={}&count={}",
+                urlencoding::encode(&query_text),
+                max_results
+            );
+            // The Brave API exposes first-party country and language filters;
+            // pass the caller's bounds through when they are set.
+            if let Some(region) = region {
+                url.push_str("&country=");
+                url.push_str(&urlencoding::encode(&region));
+            }
+            if let Some(language) = language {
+                url.push_str("&search_lang=");
+                url.push_str(&urlencoding::encode(&language));
+            }
             let http = crate::research::http::client(PROVIDER)?;
             let response = http
                 .get(&url)
@@ -102,12 +122,12 @@ impl SearchProvider for BraveProvider {
 
             // An empty Brave response is reported as `NoResults`, so the
             // pipeline can distinguish "no matches" from "provider failed".
-            let results = crate::research::http::require_results(PROVIDER, &query, results)?;
+            let results = crate::research::http::require_results(PROVIDER, &query_text, results)?;
 
             Ok(SearchResults {
                 results,
                 provider: PROVIDER.to_string(),
-                query,
+                query: query_text,
                 retrieved_at: chrono::Utc::now(),
             })
         })

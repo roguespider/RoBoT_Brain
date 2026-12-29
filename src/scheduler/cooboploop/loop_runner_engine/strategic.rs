@@ -15,7 +15,7 @@ impl LoopRunner {
             let maint_obj = crate::learning::strategic::StrategicObjective::new(
                 "default-maintenance",
                 "System Maintenance",
-                crate::learning::strategic::StrategicCategory::SystemReliability,
+                crate::scheduler::cooboploop::strategic::StrategicObjective::MaintainSystemReliability,
                 "Monitor system health and reliability",
                 1,
             );
@@ -24,7 +24,7 @@ impl LoopRunner {
             let memory_obj = crate::learning::strategic::StrategicObjective::new(
                 "default-memory",
                 "Memory Optimization",
-                crate::learning::strategic::StrategicCategory::MemoryRetrieval,
+                crate::scheduler::cooboploop::strategic::StrategicObjective::ImproveMemoryRetrieval,
                 "Optimize memory retrieval and retention",
                 2,
             );
@@ -33,7 +33,7 @@ impl LoopRunner {
             let tool_obj = crate::learning::strategic::StrategicObjective::new(
                 "default-tools",
                 "Tool Capability Expansion",
-                crate::learning::strategic::StrategicCategory::ToolCapability,
+                crate::scheduler::cooboploop::strategic::StrategicObjective::ExpandToolCapability,
                 "Expand tool capabilities and integrations",
                 3,
             );
@@ -42,7 +42,7 @@ impl LoopRunner {
             let inference_obj = crate::learning::strategic::StrategicObjective::new(
                 "default-inference",
                 "Inference Efficiency",
-                crate::learning::strategic::StrategicCategory::InferenceEfficiency,
+                crate::scheduler::cooboploop::strategic::StrategicObjective::IncreaseInferenceEfficiency,
                 "Improve inference performance and reduce latency",
                 4,
             );
@@ -51,7 +51,7 @@ impl LoopRunner {
             let hardware_obj = crate::learning::strategic::StrategicObjective::new(
                 "default-hardware",
                 "Hardware Optimization",
-                crate::learning::strategic::StrategicCategory::HardwareUtilization,
+                crate::scheduler::cooboploop::strategic::StrategicObjective::ImproveHardwareUtilization,
                 "Optimize hardware utilization and resource allocation",
                 5,
             );
@@ -60,7 +60,7 @@ impl LoopRunner {
             let failure_obj = crate::learning::strategic::StrategicObjective::new(
                 "default-failure",
                 "Failure Reduction",
-                crate::learning::strategic::StrategicCategory::FailureReduction,
+                crate::scheduler::cooboploop::strategic::StrategicObjective::ReduceRepeatedFailures,
                 "Reduce repeated failures and improve reliability",
                 6,
             );
@@ -69,7 +69,7 @@ impl LoopRunner {
             let research_obj = crate::learning::strategic::StrategicObjective::new(
                 "default-research",
                 "Research Initiative",
-                crate::learning::strategic::StrategicCategory::ResearchCapability,
+                crate::scheduler::cooboploop::strategic::StrategicObjective::DevelopResearchCapability,
                 "Investigate capability gaps and improvement opportunities",
                 7,
             );
@@ -78,7 +78,7 @@ impl LoopRunner {
             let planning_obj = crate::learning::strategic::StrategicObjective::new(
                 "default-planning",
                 "Planning Reliability",
-                crate::learning::strategic::StrategicCategory::PlanningReliability,
+                crate::scheduler::cooboploop::strategic::StrategicObjective::ImprovePlanningReliability,
                 "Improve planning reliability and reduce failures",
                 8,
             );
@@ -135,24 +135,14 @@ impl LoopRunner {
         if let Ok(mut reg_guard) = self.strategic_registry.lock() {
             for obj in active_objectives {
                 if !reg_guard.list().iter().any(|r| r.id == obj.id) {
-                    let category_str = obj.category.label().to_string();
-                    let category = match category_str.as_str() {
-                        "SystemReliability" => crate::scheduler::cooboploop::strategic::StrategicObjective::MaintainSystemReliability,
-                        "MemoryRetrieval" => crate::scheduler::cooboploop::strategic::StrategicObjective::ImproveMemoryRetrieval,
-                        "InferenceEfficiency" => crate::scheduler::cooboploop::strategic::StrategicObjective::IncreaseInferenceEfficiency,
-                        "ToolCapability" => crate::scheduler::cooboploop::strategic::StrategicObjective::ExpandToolCapability,
-                        "HardwareUtilization" => crate::scheduler::cooboploop::strategic::StrategicObjective::ImproveHardwareUtilization,
-                        "FailureReduction" => crate::scheduler::cooboploop::strategic::StrategicObjective::ReduceRepeatedFailures,
-                        "ResearchCapability" => crate::scheduler::cooboploop::strategic::StrategicObjective::DevelopResearchCapability,
-                        "PlanningReliability" => crate::scheduler::cooboploop::strategic::StrategicObjective::ImprovePlanningReliability,
-                        _ => crate::scheduler::cooboploop::strategic::StrategicObjective::MaintainSystemReliability,
-                    };
                     let record_id = obj.id.clone();
                     let record =
                         crate::scheduler::cooboploop::strategic::StrategicObjectiveRecord {
                             id: record_id.clone(),
                             name: obj.name.clone(),
-                            category,
+                            // Canonical enum type — direct assignment replaces
+                            // the old string-label bridge + wildcard fallback.
+                            category: obj.category.clone(),
                             status: obj.status.clone(),
                             priority: obj.priority as f32,
                             created_at: chrono::DateTime::from_timestamp(obj.created_at, 0)

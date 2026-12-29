@@ -7,8 +7,9 @@
 //!
 //! Supported styles: `bibtex`, `apa`, `mla`, `chicago`, `ris`.
 
+use crate::research::crossref::{CrossrefAuthor, CrossrefDate};
 use crate::research::errors::ResearchError;
-use crate::research::provider::{SearchProvider, SearchResults, SearchSource};
+use crate::research::provider::{SearchProvider, SearchQuery, SearchResults, SearchSource};
 use serde::Deserialize;
 
 const PROVIDER: &str = "format_citations";
@@ -46,19 +47,8 @@ struct CrossrefMessage {
     doi: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct CrossrefAuthor {
-    #[serde(default)]
-    family: Option<String>,
-    #[serde(default)]
-    given: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CrossrefDate {
-    #[serde(default)]
-    date_parts: Vec<Vec<i64>>,
-}
+// `CrossrefAuthor` / `CrossrefDate` are imported from the `crossref` module:
+// one shared definition, no duplicate shape.
 
 /// Author rendered as `Family, Given`.
 fn author_bibtex(author: &CrossrefAuthor) -> String {
@@ -305,11 +295,11 @@ impl Default for FormatCitationsProvider {
 impl SearchProvider for FormatCitationsProvider {
     fn search(
         &self,
-        query: &str,
+        query: &SearchQuery,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<SearchResults, ResearchError>> + Send>,
     > {
-        let query = query.to_string();
+        let query_text = query.query.clone();
         Box::pin(async move {
             // The adapter takes a DOI and a style rather than a free-text query,
             // so the trait path reports that plainly instead of inventing a
@@ -317,7 +307,7 @@ impl SearchProvider for FormatCitationsProvider {
             Err(ResearchError::ProviderError {
                 provider: PROVIDER.to_string(),
                 message: format!(
-                    "format_citations takes a DOI and a format argument, not a free-text query (received: {query})"
+                    "format_citations takes a DOI and a format argument, not a free-text query (received: {query_text})"
                 ),
             })
         })

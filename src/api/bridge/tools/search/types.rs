@@ -42,6 +42,12 @@ pub struct WebExtractInput {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ResearchInput {
     pub query: String,
+    /// Optional use-case routing chain (research_engine.md L163-186): when
+    /// set, the query is routed through that ordered tool sequence instead of
+    /// the research pipeline. One of: market_intelligence, academic_workflow,
+    /// financial_research, social_listening, link_rescue, research_assistant,
+    /// location_research.
+    pub chain: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]

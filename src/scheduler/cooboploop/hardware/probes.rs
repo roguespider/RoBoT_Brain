@@ -427,10 +427,16 @@ fn env_with_fallback(primary: &str, fallback: &str) -> Option<String> {
 }
 
 fn detect_utilization() -> f32 {
-    // §12 / T-COO-44: approximate CPU/memory utilization
+    // §12 / T-COO-44: approximate CPU/memory utilization. Scaled to a
+    // percentage (0.0-100.0) here at the producer because the consuming field
+    // current_utilization_percent carries percent semantics: consumers
+    // (derive_runtime_tier, runtime selection in the cognitive cycle) divide
+    // it by 100.0 to obtain compute pressure. Storing the raw 0.0-1.0 ratio
+    // capped pressure at 0.01 and made the lightweight runtime tier
+    // (pressure > 0.8) unreachable.
     let (total_mb, available_mb) = detect_memory_mb();
     if total_mb > 0 {
-        (1.0 - (available_mb as f32 / total_mb as f32)).clamp(0.0, 1.0)
+        ((1.0 - (available_mb as f32 / total_mb as f32)).clamp(0.0, 1.0)) * 100.0
     } else {
         0.0
     }

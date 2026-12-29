@@ -12,7 +12,7 @@
 //! and the output says so explicitly.
 
 use crate::research::errors::ResearchError;
-use crate::research::provider::{SearchProvider, SearchResults, SearchSource};
+use crate::research::provider::{SearchProvider, SearchQuery, SearchResults, SearchSource};
 use serde::Serialize;
 
 const PROVIDER: &str = "score_reliability";
@@ -226,15 +226,15 @@ impl Default for ScoreReliabilityProvider {
 impl SearchProvider for ScoreReliabilityProvider {
     fn search(
         &self,
-        query: &str,
+        query: &SearchQuery,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<SearchResults, ResearchError>> + Send>,
     > {
-        let query = query.to_string();
+        let query_text = query.query.clone();
         Box::pin(async move {
             // The adapter analyses URLs; a free-text query is scored as a single
             // URL when it looks like one, and reported plainly otherwise.
-            let trimmed = query.trim();
+            let trimmed = query_text.trim();
             if crate::research::sanitize::is_citable_url(trimmed) {
                 let assessment = score_url(trimmed);
                 let result = crate::research::sanitize::build_result(
@@ -247,14 +247,14 @@ impl SearchProvider for ScoreReliabilityProvider {
                 return Ok(SearchResults {
                     results: vec![result],
                     provider: PROVIDER.to_string(),
-                    query,
+                    query: query_text,
                     retrieved_at: chrono::Utc::now(),
                 });
             }
             Err(ResearchError::ProviderError {
                 provider: PROVIDER.to_string(),
                 message: format!(
-                    "score_reliability takes a list of URLs, not a free-text query (received: {query})"
+                    "score_reliability takes a list of URLs, not a free-text query (received: {query_text})"
                 ),
             })
         })

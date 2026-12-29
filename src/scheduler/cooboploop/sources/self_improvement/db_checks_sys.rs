@@ -4,7 +4,7 @@
 //! error detection, recovery procedures, stale knowledge.
 
 use crate::scheduler::cooboploop::queue::{AgentGoal, GoalStatus};
-use crate::scheduler::cooboploop::sources::ObjectiveSource;
+use crate::scheduler::cooboploop::sources::{ImprovementTarget, ObjectiveSource};
 
 // ---------------------------------------------------------------------------
 // 8. Hardware utilization — compare latest hardware snapshots
@@ -64,7 +64,8 @@ pub(super) fn check_hardware_utilization(conn: &rusqlite::Connection) -> Vec<Age
                 ),
                 status: GoalStatus::Discovered,
                 priority: 0.4,
-                source: ObjectiveSource::ImprovementTarget,
+                source: ObjectiveSource::HardwareUtilization,
+                improvement_target: Some(ImprovementTarget::HardwareUtilization),
                 expected_value: 1.0,
                 risk: 0.1,
                 learning_value: 0.3,
@@ -100,7 +101,8 @@ pub(super) fn check_hardware_utilization(conn: &rusqlite::Connection) -> Vec<Age
                 ),
                 status: GoalStatus::Discovered,
                 priority: 0.3,
-                source: ObjectiveSource::ImprovementTarget,
+                source: ObjectiveSource::HardwareUtilization,
+                improvement_target: Some(ImprovementTarget::HardwareUtilization),
                 expected_value: 1.0,
                 risk: 0.1,
                 learning_value: 0.2,
@@ -129,10 +131,10 @@ pub(super) fn check_inference_performance(conn: &rusqlite::Connection) -> Vec<Ag
     let sql = "\
         SELECT id, topic, confidence, timestamp \
         FROM learning_updates \
-        WHERE topic LIKE '%inference%' \
+        WHERE (topic LIKE '%inference%' \
            OR topic LIKE '%llm%' \
-           OR topic LIKE '%model%' \
-        AND confidence < 0.6 \
+           OR topic LIKE '%model%') \
+           AND confidence < 0.6 \
         ORDER BY confidence ASC, timestamp DESC \
         LIMIT 10";
     let mut stmt = match conn.prepare(sql) {
@@ -172,7 +174,8 @@ pub(super) fn check_inference_performance(conn: &rusqlite::Connection) -> Vec<Ag
             ),
             status: GoalStatus::Discovered,
             priority: (0.6 + (0.6 - confidence) * 0.4) as f32,
-            source: ObjectiveSource::ImprovementTarget,
+            source: ObjectiveSource::InferencePerformance,
+            improvement_target: Some(ImprovementTarget::InferencePerformance),
             expected_value: 1.0,
             risk: 0.4,
             learning_value: 0.9,
@@ -251,6 +254,7 @@ pub(super) fn check_resource_utilization(conn: &rusqlite::Connection) -> Vec<Age
                 status: GoalStatus::Discovered,
                 priority: 0.8,
                 source: ObjectiveSource::ImprovementTarget,
+                improvement_target: Some(ImprovementTarget::ResourceUtilization),
                 expected_value: 1.0,
                 risk: 0.5,
                 learning_value: 0.6,
@@ -283,6 +287,7 @@ pub(super) fn check_resource_utilization(conn: &rusqlite::Connection) -> Vec<Age
                 status: GoalStatus::Discovered,
                 priority: 0.75,
                 source: ObjectiveSource::ImprovementTarget,
+                improvement_target: Some(ImprovementTarget::ResourceUtilization),
                 expected_value: 1.0,
                 risk: 0.4,
                 learning_value: 0.4,
@@ -310,6 +315,7 @@ pub(super) fn check_resource_utilization(conn: &rusqlite::Connection) -> Vec<Age
             status: GoalStatus::Discovered,
             priority: 0.85,
             source: ObjectiveSource::ImprovementTarget,
+            improvement_target: Some(ImprovementTarget::ResourceUtilization),
             expected_value: 1.0,
             risk: 0.6,
             learning_value: 0.5,
@@ -390,6 +396,7 @@ pub(super) fn check_error_detection(conn: &rusqlite::Connection) -> Vec<AgentGoa
                 0.6 + (cnt as f64) * 0.03
             }) as f32,
             source: ObjectiveSource::ImprovementTarget,
+            improvement_target: Some(ImprovementTarget::ErrorDetection),
             expected_value: 1.0,
             risk: if severity == "high" { 0.5 } else { 0.3 },
             learning_value: 0.7,
@@ -471,6 +478,7 @@ pub(super) fn check_recovery_procedures(conn: &rusqlite::Connection) -> Vec<Agen
             status: GoalStatus::Discovered,
             priority: (0.5 + (1.0 - efficiency_score) * 0.4) as f32,
             source: ObjectiveSource::ImprovementTarget,
+            improvement_target: Some(ImprovementTarget::RecoveryProcedure),
             expected_value: 1.0,
             risk: 0.3,
             learning_value: 0.8,
@@ -527,6 +535,7 @@ pub(super) fn check_stale_knowledge(source: &super::SelfImprovementSource) -> Ve
                 status: GoalStatus::Discovered,
                 priority: (0.5 + (days as f64 / 365.0) * 0.3) as f32,
                 source: ObjectiveSource::ImprovementTarget,
+                improvement_target: None,
                 expected_value: 1.0,
                 risk: 0.2,
                 learning_value: 0.6,

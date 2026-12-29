@@ -88,7 +88,7 @@ class RobotBrainClient:
                 f"Server did not become ready within 90s. Last stderr: {tail}"
             ) from None
         # Send initialize request (protocol version 2025-03-26, matching Rust client)
-        await self._send(
+        init_id = await self._send(
             "initialize",
             {
                 "protocolVersion": "2025-03-26",
@@ -99,7 +99,7 @@ class RobotBrainClient:
         # Send notifications/initialized (required by MCP spec)
         await self._send_notification("notifications/initialized", {})
         # Discard the initialize response
-        await self._read_response_line()
+        await self._read_response_line(init_id)
 
     async def _drain_stderr(self) -> None:
         """Continuously read server stderr; sets the ready event on the banner."""
@@ -160,22 +160,24 @@ class RobotBrainClient:
         self._memory_searched = True
         return result
 
-    async def call_tool(self, tool_name: str, params: dict) -> dict:
+    async def call_tool(
+        self, tool_name: str, params: dict, timeout: float = 30.0
+    ) -> dict:
         """Call any MCP tool."""
         if not self._workflow_retrieved:
             raise RuntimeError("Must call get_workflow() first")
         if not self._memory_searched and tool_name != "search_memory":
             raise RuntimeError("Must call search_memory() first")
-        return await self._call_tool_impl(tool_name, params)
+        return await self._call_tool_impl(tool_name, params, timeout)
 
     async def list_tools(self) -> list:
         """List all available tools."""
-        await self._send("tools/list", {})
-        response = await self._read_response_line(timeout=15.0)
+        list_id = await self._send("tools/list", {})
+        response = await self._read_response_line(list_id, timeout=15.0)
         data = json.loads(response)
         return data["result"]["tools"]
 
-    async def _send(self, method: str, params: dict) -> None:
+    async def _send(self, method: str, params: dict) -> int:
         """Send a JSON-RPC request (line-based)."""
         self._request_id += 1
         request = json.dumps(
@@ -195,6 +197,7 @@ class RobotBrainClient:
             raise RuntimeError("Process stdin not available")
         stdin.write((request + "\n").encode())
         await stdin.drain()
+        return self._request_id
 
     async def _send_notification(self, method: str, params: dict) -> None:
         """Send a notification (no response expected)."""
@@ -214,8 +217,8 @@ class RobotBrainClient:
         stdin.write((notification + "\n").encode())
         await stdin.drain()
 
-    async def _read_response_line(self, timeout: float = 30.0) -> str:
-        """Read one line from stdout that looks like a JSON-RPC response."""
+    async def _read_response_line(self, expected_id: int, timeout: float = 30.0) -> str:
+        """Read one line from stdout that is the JSON-RPC response for expected_id."""
         process = self._process
         if process is None:
             raise RuntimeError("Process not started")
@@ -228,8 +231,18 @@ class RobotBrainClient:
             except TimeoutError:
                 break
             line_str = line.decode().strip()
-            if line_str and line_str.startswith("{") and "jsonrpc" in line_str:
+            try:
+                data = json.loads(line_str)
+            except json.JSONDecodeError:
+                logger.debug("Skipped non-JSON line: %s", line_str[:200])
+                continue
+            if (
+                isinstance(data, dict)
+                and "jsonrpc" in data
+                and data.get("id") == expected_id
+            ):
                 return line_str
+            logger.debug("Skipped non-matching JSON-RPC line: %s", line_str[:200])
         stderr_tail = " | ".join(self._recent_stderr[-10:])
         raise RuntimeError(
             f"No JSON-RPC response received within {timeout}s. "
@@ -242,14 +255,14 @@ class RobotBrainClient:
     ) -> dict:
         """Call a tool and return the parsed result."""
         try:
-            await self._send(
+            req_id = await self._send(
                 "tools/call",
                 {
                     "name": tool_name,
                     "arguments": params,
                 },
             )
-            response = await self._read_response_line(timeout=timeout)
+            response = await self._read_response_line(req_id, timeout=timeout)
             data = json.loads(response)
             # Check for error responses first (JSON-RPC error format)
             if "error" in data:

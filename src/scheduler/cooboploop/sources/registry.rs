@@ -37,7 +37,7 @@ impl ObjectiveSourceRegistry {
     /// sequential request loop) for far longer than clients will wait.
     const DISCOVERY_BUDGET_SECS: u64 = 12;
 
-    pub fn discover_all(&self) -> Vec<AgentGoal> {
+    pub async fn discover_all(&self) -> Vec<AgentGoal> {
         use std::time::Instant;
 
         let deadline = Instant::now() + std::time::Duration::from_secs(Self::DISCOVERY_BUDGET_SECS);
@@ -51,7 +51,7 @@ impl ObjectiveSourceRegistry {
                 );
                 break;
             }
-            raw_objectives.extend(provider.discover());
+            raw_objectives.extend(provider.discover().await);
         }
         // Deduplicate by title, keeping the highest priority version of each.
         // Per architecture: multiple sources may generate the same objective;
@@ -113,6 +113,19 @@ impl ObjectiveSourceRegistry {
     ) {
         for provider in &mut self.providers {
             provider.set_research_manager(manager.clone());
+        }
+    }
+
+    /// Wire the shared world model into every provider that supports it
+    /// (CoObOpLoop.md §3.3 memory-inconsistency detection and §3.4
+    /// capability-gap detection). Providers without world-model state keep the
+    /// default no-op injection.
+    pub fn set_world_model(
+        &mut self,
+        world_model: Option<std::sync::Arc<crate::knowledge::world_model::store::WorldModel>>,
+    ) {
+        for provider in &mut self.providers {
+            provider.set_world_model(world_model.clone());
         }
     }
 

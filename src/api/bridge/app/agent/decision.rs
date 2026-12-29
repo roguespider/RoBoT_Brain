@@ -6,11 +6,13 @@
 //! score. If confidence clears the goal's threshold, the best-supported action
 //! candidate is selected for execution.
 
+use crate::database::sqlite::SqliteDatabase;
 use crate::experience::types::{Experience, ExperienceScore};
 use crate::knowledge::KnowledgeItem;
 use crate::memory::retrieval::RetrievalResult;
 use crate::planning::engine::types::PlanStep;
 use crate::research::ResearchResult;
+use std::sync::Arc;
 
 /// Confidence threshold for triggering the research engine.
 /// Research is only used when all internal sources fail to reach this confidence.
@@ -298,7 +300,8 @@ pub fn check_internal_sources(
         }
     }
     // Tier 6: Workflows/Plans - check for existing plans (Architecture §4.6)
-    // Actual subsystem APIs: crate::planner::list_workflows(), crate::planner::get_plan()
+    // Actual subsystem APIs: crate::planning::engine::Planner (plan lifecycle),
+    // crate::planning::state::PlanningState (active plan views)
     // Checked here via Workflow-type memory items; full async check in agent loop.
     for item in memory {
         if item.item.memory_type == crate::memory::types::MemoryType::Workflow {
@@ -375,10 +378,18 @@ impl Decision {
 /// reports whether that packet is eligible for memory promotion (confidence
 /// >= 0.7 with no unresolved contradictions).
 ///
+/// `database` is the durable handle the pipeline persists its Rule 7 research
+/// experience through (research_engine.md L212-215). Passing `None` keeps the
+/// experience in-memory only; callers that hold a database handle pass it so
+/// this path records experiences exactly like the MCP tool path does.
+///
 /// Returns `None` when research is unavailable or fails. The failure is logged
 /// with its cause rather than being converted into an empty success, so the
 /// caller can tell "no evidence found" from "research could not run".
-pub async fn trigger_research_on_failure(query: &str) -> Option<ResearchResult> {
+pub async fn trigger_research_on_failure(
+    query: &str,
+    database: Option<Arc<SqliteDatabase>>,
+) -> Option<ResearchResult> {
     #[cfg(feature = "http")]
     {
         // Readiness is checked here, at the point of use, so a disabled or
@@ -392,7 +403,13 @@ pub async fn trigger_research_on_failure(query: &str) -> Option<ResearchResult> 
             return None;
         }
         let providers = crate::research::adapter_registry::all_providers();
-        let pipeline = crate::research::pipeline::ResearchPipeline::new(providers);
+        let mut pipeline = crate::research::pipeline::ResearchPipeline::new(providers);
+        if let Some(db) = database {
+            // Rule 7: the research experience is persisted through the same
+            // database handle the caller already holds, so the agent-loop path
+            // records experiences durably instead of dropping them.
+            pipeline = pipeline.with_database(db);
+        }
         match pipeline
             .run_pipeline(query, crate::research::pipeline::Mode::Auto)
             .await
@@ -437,7 +454,11 @@ pub async fn trigger_research_on_failure(query: &str) -> Option<ResearchResult> 
     }
     #[cfg(not(feature = "http"))]
     {
-        tracing::debug!(query, "Research not available (http feature disabled)");
+        tracing::debug!(
+            query,
+            persistence_available = database.is_some(),
+            "Research not available (http feature disabled)"
+        );
         None
     }
 }

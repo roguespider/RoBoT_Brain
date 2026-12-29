@@ -45,7 +45,9 @@ async def run_pytest_file(
         )
         return -1
 
-    file_timeout = min(remaining - 5, 120)
+    # Some files (test_all_params, test_comprehensive, test_tool_coverage) make
+    # hundreds of real MCP tool round-trips and legitimately take ~9 min.
+    file_timeout = min(remaining - 5, 900)
 
     try:
         process = await asyncio.create_subprocess_shell(
@@ -71,7 +73,7 @@ async def run_pytest_file(
             )
             if output:
                 _write_to_file(output_file, output.decode(errors="replace"))
-            return process.returncode or 1
+            return process.returncode if process.returncode is not None else 1
         except TimeoutError:
             process.kill()
             await process.wait()

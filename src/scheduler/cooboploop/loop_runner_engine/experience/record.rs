@@ -2,6 +2,83 @@
 
 use crate::experience::types::{ExperienceOutcome, ExperienceType};
 use crate::scheduler::cooboploop::loop_runner_engine::{LoopRunner, LoopStage};
+use crate::scheduler::cooboploop::post_task::PostTaskEvaluation;
+use crate::scheduler::cooboploop::queue::AgentGoal;
+
+/// Derive the initial assumptions (§15 / T10.2) a goal carries into execution:
+/// the goal's OWN stated expectations and preconditions — what the executor
+/// believed before acting. Only values the goal actually declares are recorded
+/// (same honest-data policy as the proven-capabilities derivation above):
+/// probability_of_success is skipped at 0.0 because the queue documents 0.0 as
+/// "source does not assess it", and capability/dependency/cost lists are only
+/// recorded when non-empty.
+fn goal_initial_assumptions(goal: &AgentGoal) -> Vec<String> {
+    let mut assumptions = Vec::new();
+    assumptions.push(format!(
+        "goal '{}' expects value {:.2}",
+        goal.title, goal.expected_value
+    ));
+    assumptions.push(format!(
+        "goal '{}' declares risk {:.2}",
+        goal.title, goal.risk
+    ));
+    if goal.probability_of_success > 0.0 {
+        assumptions.push(format!(
+            "goal '{}' probability of success assessed at {:.2}",
+            goal.title, goal.probability_of_success
+        ));
+    }
+    if !goal.required_capabilities.is_empty() {
+        assumptions.push(format!(
+            "goal '{}' requires capabilities: {}",
+            goal.title,
+            goal.required_capabilities.join(", ")
+        ));
+    }
+    if !goal.dependencies.is_empty() {
+        assumptions.push(format!(
+            "goal '{}' depends on: {}",
+            goal.title,
+            goal.dependencies.join(", ")
+        ));
+    }
+    if let Some(deadline) = goal.deadline {
+        assumptions.push(format!(
+            "goal '{}' deadline {}",
+            goal.title,
+            deadline.to_rfc3339()
+        ));
+    }
+    if let Some(cost) = goal.estimated_cost {
+        assumptions.push(format!("goal '{}' estimated cost {:.2}", goal.title, cost));
+    }
+    if !goal.resource_requirements.is_empty() {
+        assumptions.push(format!(
+            "goal '{}' resource requirements: {}",
+            goal.title,
+            goal.resource_requirements.join(", ")
+        ));
+    }
+    assumptions
+}
+
+/// Derive the corrections (§15 / T10.8) the post-task evaluation recorded for
+/// future work: the evaluation's future-planning adjustment and its risk
+/// adjustments (learning feedback). These are the evaluation's own recorded
+/// corrections — no invented entries.
+fn evaluation_corrections(evaluation: &PostTaskEvaluation) -> Vec<String> {
+    let mut corrections = Vec::new();
+    if let Some(ref adjustment) = evaluation.future_planning_adjustment {
+        corrections.push(format!("future planning adjustment: {adjustment}"));
+    }
+    for adjustment in &evaluation.risk_adjustments {
+        corrections.push(format!(
+            "risk adjustment: {} {} (confidence impact {:.2})",
+            adjustment.domain, adjustment.direction, adjustment.confidence_impact
+        ));
+    }
+    corrections
+}
 
 /// Record experience after each cycle completion.
 pub fn record_experience(runner: &mut LoopRunner) {
@@ -115,12 +192,21 @@ pub fn record_experience(runner: &mut LoopRunner) {
         };
         exp.discovered_capabilities = proven_capabilities.clone();
 
+        // §15 / T10.2 initial assumptions + §15 / T10.8 corrections: sourced
+        // from real producer context — the goal's own stated expectations and
+        // preconditions, and the post-task evaluation's recorded corrections
+        // (future planning adjustment + risk adjustments). Never fabricated.
+        exp.initial_assumptions = goal_initial_assumptions(goal);
+        exp.corrections = evaluation_corrections(&runner.post_task_evaluation);
+
         tracing::debug!(
-            "record_experience: goal '{}' outcome {:?}, proven capabilities: {}, unsuccessful strategies: {}",
+            "record_experience: goal '{}' outcome {:?}, proven capabilities: {}, unsuccessful strategies: {}, initial assumptions: {}, corrections: {}",
             goal.title,
             exp.outcome.kind,
             exp.discovered_capabilities.len(),
-            exp.unsuccessful_strategies.len()
+            exp.unsuccessful_strategies.len(),
+            exp.initial_assumptions.len(),
+            exp.corrections.len()
         );
 
         runner.latest_experience = Some(exp.clone());
@@ -158,34 +244,17 @@ pub fn update_knowledge(runner: &mut LoopRunner) {
         }
     }
 
-    // Update capability registry based on learning history.
-    let updates_count = runner.learning_history.len();
-    let mut rec_guard = match runner.capability_registry.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    for update in &runner.learning_history {
-        // Apply capability updates from learning.
-        for cap_update in &update.capability_updates {
-            let cap_id = crate::scheduler::cooboploop::capability::CapabilityId::from_string(
-                &cap_update.capability_id,
-            );
-            if let Some(existing) = rec_guard.get(&cap_id) {
-                let new_level = (existing.level + cap_update.level_delta).min(1.0);
-                let assessment = crate::scheduler::cooboploop::capability::CapabilityAssessment {
-                    id: cap_id,
-                    name: cap_update.capability_id.clone(),
-                    level: new_level,
-                    last_assessed: Some(chrono::Utc::now()),
-                    success_rate: existing.success_rate,
-                };
-                rec_guard.update(assessment);
-            }
-        }
-    }
-
+    // Capability deltas are applied exactly once, at production time, by
+    // apply_learning_feedback (learning_feedback/mod.rs), which clamps every
+    // mutation into [0.0, 1.0]. This stage must NOT replay learning_history:
+    // replaying re-applied every past update on every cycle, so the success
+    // path saturated at 1.0 regardless of real outcomes and the failure path
+    // drifted negative without bound (this site lacked a lower clamp).
+    // learning_history is a bounded recent-update buffer (capped at
+    // MAX_LEARNING_HISTORY in cognitive_cycle/experience_glue.rs) kept for
+    // cycle tracking and prompt-quality signals only.
     tracing::debug!(
-        "update_knowledge: {} learning updates applied",
-        updates_count
+        "update_knowledge: {} learning updates in bounded history buffer",
+        runner.learning_history.len()
     );
 }

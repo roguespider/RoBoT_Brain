@@ -8,7 +8,7 @@ use crate::scheduler::cooboploop::{AgentGoal, GoalStatus};
 /// Per CoObOpLoop.md §18: strategic objectives SHALL provide direction
 /// when no immediate task exists. Active strategic objectives are
 /// converted to AgentGoal entries and enqueued into the objective queue.
-pub fn collect_objectives(runner: &mut LoopRunner) {
+pub async fn collect_objectives(runner: &mut LoopRunner) {
     runner.current_stage = LoopStage::CollectObjectives;
 
     // Feed active strategic objectives into the objective queue (§18 / T-COO-21).
@@ -61,7 +61,7 @@ pub fn collect_objectives(runner: &mut LoopRunner) {
 
     // Discover external opportunities via ObjectiveSourceRegistry (§3.2 / T-COO-40).
     // Wires OpportunityIntake::process() into the cognitive cycle.
-    for goal in runner.objective_source_registry.discover_all() {
+    for goal in runner.objective_source_registry.discover_all().await {
         let already_queued = runner.queue_guard().iter().any(|g| g.title == goal.title);
         if !already_queued && runner.queue_guard().enqueue(&goal).is_ok() {
             tracing::info!("Collected external opportunity: {}", goal.title);

@@ -392,6 +392,27 @@ FULL_PARAM_DEFAULTS = {
         "importance": 5.0,
     },
     "transcribe_audio": {"path": "param.wav", "store_as_memory": False},
+    "testing_run_validation_suite": {"suite": "architecture"},
+    "testing_run_benchmarks": {"category": "memory"},
+    "testing_run_performance": {"operation": "latency"},
+    "testing_get_test_history": {},
+    "testing_get_benchmark_history": {
+        "category": "memory",
+        "metric": "search_latency_ms",
+    },
+    "testing_list_failures": {},
+    "testing_run_regression_check": {"current_run_id": "param-run-id"},
+    "testing_run_replay": {
+        "trace_id": "param-trace",
+        "steps": [
+            {
+                "op": "store_memory",
+                "id": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+                "content": "param replay step",
+            }
+        ],
+    },
+    "testing_run_architecture_validation": {},
     "unregister_agent": {"agent_type": "param-agent", "instance_id": "param-id"},
     "unregister_skill": {"skill_id": "param-skill-id"},
     "update_knowledge": {

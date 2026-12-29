@@ -4,7 +4,7 @@
 //! software architecture (large files as code smell indicator).
 
 use crate::scheduler::cooboploop::queue::{AgentGoal, GoalStatus};
-use crate::scheduler::cooboploop::sources::ObjectiveSource;
+use crate::scheduler::cooboploop::sources::{ImprovementTarget, ObjectiveSource};
 
 /// Scan the test output report for recurring failure patterns.
 pub(super) fn check_testing() -> Vec<AgentGoal> {
@@ -51,6 +51,7 @@ pub(super) fn check_testing() -> Vec<AgentGoal> {
                 status: GoalStatus::Discovered,
                 priority: (0.5 + (count as f64) * 0.1) as f32,
                 source: ObjectiveSource::ImprovementTarget,
+                improvement_target: Some(ImprovementTarget::Testing),
                 expected_value: 1.0,
                 risk: 0.2,
                 learning_value: 0.7,
@@ -156,7 +157,8 @@ pub(super) fn check_software_architecture() -> Vec<AgentGoal> {
                 ),
                 status: GoalStatus::Discovered,
                 priority: (0.5 + (line_count as f64 - 1500.0) / 5000.0) as f32,
-                source: ObjectiveSource::ImprovementTarget,
+                source: ObjectiveSource::SoftwareArchitecture,
+                improvement_target: Some(ImprovementTarget::SoftwareArchitecture),
                 expected_value: 1.0,
                 risk: 0.3,
                 learning_value: 0.5,

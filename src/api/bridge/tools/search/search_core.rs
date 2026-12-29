@@ -86,29 +86,27 @@ pub async fn execute_get_recommendations(
 }
 
 /// Execute get reputation tool
+///
+/// Reads the real reputation store (the SQLite `reputations` table) via
+/// [`crate::experience::reputation::store::ReputationStore`]. Untracked
+/// targets report the neutral prior (0.5) with zeroed counters.
 pub async fn execute_get_reputation(
     input: super::types::GetReputationInput,
     database: &Arc<SqliteDatabase>,
 ) -> Result<ToolOutput> {
-    let conn = database.connection()?;
+    let store = crate::experience::reputation::store::ReputationStore::new(database.clone());
+    let reputation = store.load_reputation(&input.tool_name)?;
 
-    // Search for mentions of the tool
-    let results = queries::search_memory(&conn, &input.tool_name, 100)?;
-
-    // Calculate simple reputation based on mentions
-    let total_uses = results.len();
-    let high_confidence = results.iter().filter(|r| r.confidence >= 0.7).count();
-    let score = if total_uses > 0 {
-        high_confidence as f32 / total_uses as f32
-    } else {
-        0.5
+    let (score, success_count, failure_count, total_uses) = match reputation {
+        Some(rep) => (rep.score, rep.successes, rep.failures, rep.observations),
+        None => (0.5, 0, 0, 0),
     };
 
     Ok(ToolOutput::success(serde_json::json!({
         "tool_name": input.tool_name,
         "score": score,
-        "success_count": high_confidence,
-        "failure_count": total_uses - high_confidence,
+        "success_count": success_count,
+        "failure_count": failure_count,
         "total_uses": total_uses
     })))
 }

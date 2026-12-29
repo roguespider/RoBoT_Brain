@@ -67,6 +67,12 @@ impl AgentDeps {
     /// Every handle is cloned from the context; `personality` is passed
     /// separately because it is owned by the App layer, not the MCP context.
     pub fn from_context(context: &McpContext, personality: Arc<Mutex<Personality>>) -> Self {
+        // Wire the context engine with the shared database and knowledge
+        // store (Architecture Chapter 7) so the memory/knowledge retrieval
+        // stages observe real data — the same injection the App
+        // initialization performs for the long-lived agent loop engine.
+        let mut context_engine = ContextEngine::new();
+        context_engine.wire(context.database.clone(), context.knowledge.clone());
         Self {
             planner: context.planner.clone(),
             memory_retrieval: context.memory_retrieval.clone(),
@@ -79,7 +85,7 @@ impl AgentDeps {
             personality,
             metrics: context.metrics.clone(),
             world_model: context.world_model.clone(),
-            context_engine: Mutex::new(ContextEngine::new()),
+            context_engine: Mutex::new(context_engine),
         }
     }
 

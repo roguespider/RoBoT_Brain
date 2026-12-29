@@ -8,6 +8,7 @@ use crate::api::bridge::tools::ToolOutput;
 use crate::api::bridge::tools::cooboploop::inputs::*;
 use crate::experience::coordinator::ExperienceCoordinator;
 use crate::experience::types::{Experience, ExperienceOutcome, ExperienceType};
+use crate::scheduler::cooboploop::human::{HumanAction, HumanActionHandler};
 use crate::scheduler::cooboploop::queue::GoalStatus;
 use crate::scheduler::cooboploop::queue::ObjectiveQueue;
 use crate::scheduler::cooboploop::sources::ObjectiveSource;
@@ -77,10 +78,31 @@ fn record_manual_terminal_experience(
 }
 
 /// Execute cooboploop_enqueue_goal
+///
+/// G11 / doc §16 (T11.1): the objective-creation request is routed through the
+/// shared HumanActionHandler as HumanAction::CreateObjective, so the action
+/// reaches the SAME shared audit log the other human-action tools append to
+/// (get_loop_status reports it). The executor's own enqueue below stays the
+/// source of truth for the queue; the dispatch arm records the audited action
+/// (queue argument is None on purpose: passing the live queue would make the
+/// dispatch arm enqueue a second, generic goal alongside the caller's real one).
 pub async fn execute_cooboploop_enqueue_goal(
     input: CooboploopEnqueueGoalInput,
     queue: &Arc<Mutex<ObjectiveQueue>>,
+    human_handler: &Arc<Mutex<HumanActionHandler>>,
 ) -> ToolOutput {
+    // G11: record the CreateObjective human action in the shared audit log.
+    let dispatch_result = {
+        let mut handler = match human_handler.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        handler.dispatch(HumanAction::CreateObjective, "human", None, None)
+    };
+    tracing::debug!(
+        dispatch_result = %dispatch_result,
+        "enqueue_goal CreateObjective recorded in shared human action handler"
+    );
     let mut queue = match queue.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -93,6 +115,7 @@ pub async fn execute_cooboploop_enqueue_goal(
             "learning" => ObjectiveSource::LearningTarget,
             "self_improvement" => ObjectiveSource::ImprovementTarget,
             "strategic" => ObjectiveSource::StrategicObjective,
+            "research" => ObjectiveSource::Research,
             _ => ObjectiveSource::SystemTrigger,
         },
         None => ObjectiveSource::SystemTrigger,

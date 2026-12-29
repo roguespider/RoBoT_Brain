@@ -7,13 +7,24 @@ use crate::scheduler::cooboploop::queue::GoalStatus;
 pub fn verify(runner: &mut LoopRunner) {
     runner.current_stage = LoopStage::Verify;
 
+    // Q2 (spec §8 question 2: "did verification confirm success?") must carry
+    // an independent signal from Q1 (did_succeed: the self-reported outcome
+    // string classified in the match below). Q2 is therefore derived from the
+    // verification stage's OWN checks — the queue lifecycle state machine —
+    // never copied from Q1. Start from the honest default (unconfirmed); it
+    // becomes true only when every check passes: goal found in the queue, goal
+    // was Active, both state-machine transitions accepted, and the verified
+    // terminal status is Completed. The early returns leave Q2 false, so a
+    // self-reported "completed" that the state machine cannot confirm yields
+    // did_succeed=true with verification_confirmed=false.
+    runner.post_task_evaluation.verification_confirmed = false;
+
     // Compare execution_result against the original plan to determine outcome.
     let outcome = runner.execution_result.as_deref().unwrap_or("unknown");
 
     match outcome {
         "completed" => {
             runner.post_task_evaluation.did_succeed = true;
-            runner.post_task_evaluation.verification_confirmed = true;
             tracing::info!(
                 "verify: execution verified SUCCESS for goal '{}'",
                 runner
@@ -25,7 +36,6 @@ pub fn verify(runner: &mut LoopRunner) {
         }
         "failed" => {
             runner.post_task_evaluation.did_succeed = false;
-            runner.post_task_evaluation.verification_confirmed = false;
             runner.post_task_evaluation.add_unexpected_problem(format!(
                 "Execution of '{}' returned failure",
                 runner
@@ -45,7 +55,6 @@ pub fn verify(runner: &mut LoopRunner) {
         }
         _ => {
             runner.post_task_evaluation.did_succeed = false;
-            runner.post_task_evaluation.verification_confirmed = false;
             runner
                 .post_task_evaluation
                 .add_unexpected_problem(format!("Unknown execution outcome: '{outcome}'"));
@@ -105,6 +114,12 @@ pub fn verify(runner: &mut LoopRunner) {
         if final_status == GoalStatus::Completed {
             runner.cognitive_completion_count = runner.cognitive_completion_count.saturating_add(1);
         }
+        // Q2 derivation (see the reset at the top of verify): every
+        // verification check passed — the goal was found, was Active, both
+        // lifecycle transitions were accepted by the queue state machine —
+        // and the verified terminal status is Completed, so verification
+        // confirms success.
+        runner.post_task_evaluation.verification_confirmed = final_status == GoalStatus::Completed;
         // Persist the completion state alongside the terminal status (section 4).
         // Single guard acquisition: queue_guard() wraps a non-reentrant std
         // Mutex, and an if-let scrutinee guard lives for the whole then-block,
@@ -128,5 +143,35 @@ pub fn verify(runner: &mut LoopRunner) {
             goal.id,
             final_status
         );
+        // Record the verification decision (Architecture §27.10
+        // decision_records): the verification stage's own checks produce
+        // the decision trail for this goal.
+        let confidence = if runner.post_task_evaluation.verification_confirmed {
+            1.0
+        } else {
+            0.0
+        };
+        let payload = serde_json::json!({
+            "goal_id": goal.id,
+            "outcome": outcome,
+            "did_succeed": runner.post_task_evaluation.did_succeed,
+            "verification_confirmed": runner.post_task_evaluation.verification_confirmed,
+            "final_status": format!("{:?}", final_status),
+        });
+        let reasoning = format!(
+            "verification stage outcome '{}': did_succeed={}, verification_confirmed={}",
+            outcome,
+            runner.post_task_evaluation.did_succeed,
+            runner.post_task_evaluation.verification_confirmed
+        );
+        if let Err(e) = crate::tracing::record_decision(
+            &goal.id,
+            "goal_verification",
+            &reasoning,
+            confidence,
+            payload,
+        ) {
+            tracing::warn!(error = %e, "Failed to record verification decision");
+        }
     }
 }

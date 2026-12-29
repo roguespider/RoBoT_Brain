@@ -145,7 +145,7 @@ pub async fn execute_cooboploop_create_research_objective(
         description: format!("Research objective #{id}: {topic}"),
         status: crate::scheduler::cooboploop::queue::GoalStatus::Discovered,
         priority,
-        source: crate::scheduler::cooboploop::sources::ObjectiveSource::SystemTrigger,
+        source: crate::scheduler::cooboploop::sources::ObjectiveSource::Research,
         expected_value: 0.7,
         risk: 0.3,
         learning_value: 0.9,

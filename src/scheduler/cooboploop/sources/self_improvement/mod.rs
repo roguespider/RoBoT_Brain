@@ -45,44 +45,71 @@ impl super::ObjectiveSourceProvider for SelfImprovementSource {
         ObjectiveSource::ImprovementTarget
     }
 
-    fn discover(&self) -> Vec<AgentGoal> {
-        let mut goals = Vec::new();
+    fn discover(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<AgentGoal>> + Send + '_>> {
+        Box::pin(async move {
+            let mut goals = Vec::new();
 
-        let db_path = resolve_db_path();
-        let conn_guard = match rusqlite::Connection::open(&db_path) {
-            Ok(conn) => Some(conn),
-            Err(e) => {
-                tracing::debug!(
-                    "self_improvement: cannot open database at {}: {e}",
-                    db_path.display()
-                );
-                None
+            let db_path = resolve_db_path();
+            let conn_guard = match rusqlite::Connection::open(&db_path) {
+                Ok(conn) => Some(conn),
+                Err(e) => {
+                    tracing::debug!(
+                        "self_improvement: cannot open database at {}: {e}",
+                        db_path.display()
+                    );
+                    None
+                }
+            };
+
+            if let Some(ref conn) = conn_guard {
+                goals.extend(db_checks_core::check_reasoning_workflows(conn));
+                goals.extend(db_checks_core::check_planning(conn));
+                goals.extend(db_checks_core::check_tool_usage(conn));
+                goals.extend(db_checks_core::check_memory_retrieval(conn));
+                goals.extend(db_checks_core::check_memory_organization(conn));
+                goals.extend(db_checks_core::check_execution_reliability(conn));
+                goals.extend(db_checks_sys::check_hardware_utilization(conn));
+                goals.extend(db_checks_sys::check_inference_performance(conn));
+                goals.extend(db_checks_sys::check_resource_utilization(conn));
+                goals.extend(db_checks_sys::check_error_detection(conn));
+                goals.extend(db_checks_sys::check_recovery_procedures(conn));
             }
-        };
 
-        if let Some(ref conn) = conn_guard {
-            goals.extend(db_checks_core::check_reasoning_workflows(conn));
-            goals.extend(db_checks_core::check_planning(conn));
-            goals.extend(db_checks_core::check_tool_usage(conn));
-            goals.extend(db_checks_core::check_memory_retrieval(conn));
-            goals.extend(db_checks_core::check_memory_organization(conn));
-            goals.extend(db_checks_core::check_execution_reliability(conn));
-            goals.extend(db_checks_sys::check_hardware_utilization(conn));
-            goals.extend(db_checks_sys::check_inference_performance(conn));
-            goals.extend(db_checks_sys::check_resource_utilization(conn));
-            goals.extend(db_checks_sys::check_error_detection(conn));
-            goals.extend(db_checks_sys::check_recovery_procedures(conn));
-        }
+            goals.extend(file_checks::check_testing());
+            goals.extend(file_checks::check_software_architecture());
+            goals.extend(db_checks_sys::check_stale_knowledge(self));
 
-        goals.extend(file_checks::check_testing());
-        goals.extend(file_checks::check_software_architecture());
-        goals.extend(db_checks_sys::check_stale_knowledge(self));
-
-        goals
+            goals
+        })
     }
 
     fn name(&self) -> &str {
         "self_improvement"
+    }
+
+    /// Retain the shared knowledge store so check_stale_knowledge can detect
+    /// outdated knowledge (§3.5). The capability registry and objective queue
+    /// are signature-conformant parameters this provider holds no state for;
+    /// they are logged so the injection stays observable.
+    fn inject_shared_refs(
+        &mut self,
+        capability_registry: Option<
+            Arc<std::sync::Mutex<crate::scheduler::cooboploop::capability::CapabilityRegistry>>,
+        >,
+        knowledge_store: Option<Arc<crate::knowledge::store::KnowledgeStore>>,
+        objective_queue: Option<
+            Arc<std::sync::Mutex<crate::scheduler::cooboploop::queue::ObjectiveQueue>>,
+        >,
+    ) {
+        tracing::trace!(
+            capability_registry_shared = capability_registry.is_some(),
+            objective_queue_shared = objective_queue.is_some(),
+            knowledge_store_shared = knowledge_store.is_some(),
+            "SelfImprovementSource: shared-reference injection observed; knowledge store retained"
+        );
+        self.knowledge_store = knowledge_store;
     }
 }
 
@@ -97,6 +124,7 @@ impl SelfImprovementSource {
             status: GoalStatus::Discovered,
             priority: 0.5,
             source: ObjectiveSource::ImprovementTarget,
+            improvement_target: Some(detail),
             expected_value: 1.0,
             risk: 0.3,
             learning_value: 0.0,

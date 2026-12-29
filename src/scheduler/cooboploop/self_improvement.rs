@@ -98,24 +98,13 @@ impl SelfImprovementGuard {
             ))
         }
     }
-
-    /// Wire SelfImprovementGuard by constructing it in a factory method.
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-impl Default for SelfImprovementGuard {
-    fn default() -> Self {
-        Self
-    }
 }
 
 /// Self-improvement pipeline runner.
 use super::capability::{AutonomyLevel, CapabilityId, CapabilityRegistry};
 use super::llm_provider::LlmProvider;
 use super::queue::{AgentGoal, GoalStatus};
-use super::research::ResearchObjective;
+use super::research::{ResearchManager, ResearchObjective};
 use super::sources::ObjectiveSource;
 use std::sync::{Arc, Mutex};
 
@@ -141,6 +130,11 @@ pub struct SelfImprovementPipeline {
     /// consulted by the GenerateProposal stage. When absent, the stage
     /// records an honest "no LLM provider configured" reflection.
     llm_provider: Option<Arc<dyn LlmProvider + Send + Sync>>,
+    /// Fix 4 (spec §11: Research as an Objective): shared research manager
+    /// the Research stage persists dispatchable research objectives through.
+    /// When absent, the stage records the objective locally only and logs
+    /// that no dispatch sink is wired.
+    research_manager: Option<Arc<Mutex<ResearchManager>>>,
 }
 
 impl SelfImprovementPipeline {
@@ -159,6 +153,7 @@ impl SelfImprovementPipeline {
             experience_log: Vec::new(),
             autonomy_gate: None,
             llm_provider: None,
+            research_manager: None,
         }
     }
 
@@ -174,6 +169,15 @@ impl SelfImprovementPipeline {
     /// the provider changes the observable proposal output.
     pub fn set_llm_provider(&mut self, provider: Arc<dyn LlmProvider + Send + Sync>) {
         self.llm_provider = Some(provider);
+    }
+
+    /// Wire the shared research manager so the Research stage persists the
+    /// failure-driven research objective through the real ResearchManager API
+    /// (spec §11: Research as an Objective) instead of only recording it in
+    /// last_research. The manager dedupes by topic, so repeat runs do not
+    /// churn the objective list.
+    pub fn set_research_manager(&mut self, manager: Arc<Mutex<ResearchManager>>) {
+        self.research_manager = Some(manager);
     }
 
     /// G15 (doc §22 L831): build a prompt from real pipeline state (the
@@ -294,13 +298,53 @@ impl SelfImprovementPipeline {
         self.last_objective = Some(objective);
 
         self.enter_stage(ImprovementStage::Research);
-        self.last_research = Some(super::research::ResearchObjective {
-            id: 0,
-            topic: format!("Root cause and mitigations for {limitation}"),
-            trigger: super::research::ResearchTrigger::PreviousFailure,
-            persistence_target: super::research::PersistenceTarget::Both,
-            expected_knowledge: format!("A verified prevention strategy for {limitation}"),
-            confidence: 0.0, // Initial confidence before research
+        // Fix 4 (spec §11: Research as an Objective): persist the research
+        // objective through the real ResearchManager so it is dispatched and
+        // deduplicated, not merely recorded in last_research.
+        let research_topic = format!("Root cause and mitigations for {limitation}");
+        let expected_knowledge = format!("A verified prevention strategy for {limitation}");
+        self.last_research = Some(match self.research_manager.as_ref() {
+            Some(manager) => {
+                let mut guard = match manager.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                let assigned_id = guard.create_objective(
+                    research_topic.clone(),
+                    super::research::ResearchTrigger::PreviousFailure,
+                    super::research::PersistenceTarget::Both,
+                    expected_knowledge.clone(),
+                );
+                // Mirror the manager's persisted record: dedupe may return an
+                // earlier objective for the same topic, so read back the row
+                // the manager actually holds instead of assuming fresh content.
+                guard
+                    .list()
+                    .iter()
+                    .find(|objective| objective.id == assigned_id)
+                    .cloned()
+                    .unwrap_or(super::research::ResearchObjective {
+                        id: assigned_id,
+                        topic: research_topic,
+                        trigger: super::research::ResearchTrigger::PreviousFailure,
+                        persistence_target: super::research::PersistenceTarget::Both,
+                        expected_knowledge,
+                        confidence: 0.0, // Initial confidence before research
+                    })
+            }
+            None => {
+                tracing::warn!(
+                    "Self-improvement Research stage: no ResearchManager wired; recording the research objective locally without dispatch"
+                );
+                super::research::ResearchObjective {
+                    id: 0,
+                    topic: research_topic,
+                    trigger: super::research::ResearchTrigger::PreviousFailure,
+                    persistence_target: super::research::PersistenceTarget::Both,
+                    expected_knowledge,
+                    confidence: 0.0, // Initial confidence before research
+                }
+            }
         });
 
         self.enter_stage(ImprovementStage::GenerateProposal);

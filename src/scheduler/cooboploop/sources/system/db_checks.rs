@@ -58,6 +58,7 @@ pub fn check_unresolved_errors(conn: &rusqlite::Connection) -> Vec<AgentGoal> {
             status: GoalStatus::Discovered,
             priority,
             source: ObjectiveSource::SystemTrigger,
+            improvement_target: None,
             expected_value: 1.0,
             risk: if severity == "high" { 0.6 } else { 0.4 },
             learning_value: 0.2,
@@ -143,6 +144,7 @@ pub fn check_degraded_performance(conn: &rusqlite::Connection) -> Vec<AgentGoal>
                 status: GoalStatus::Discovered,
                 priority: 0.8,
                 source: ObjectiveSource::SystemTrigger,
+                improvement_target: None,
                 expected_value: 1.0,
                 risk: 0.3,
                 learning_value: 0.3,
@@ -189,6 +191,7 @@ pub fn check_degraded_performance(conn: &rusqlite::Connection) -> Vec<AgentGoal>
                 status: GoalStatus::Discovered,
                 priority: 0.75,
                 source: ObjectiveSource::SystemTrigger,
+                improvement_target: None,
                 expected_value: 1.0,
                 risk: 0.3,
                 learning_value: 0.2,
@@ -220,6 +223,7 @@ pub fn check_degraded_performance(conn: &rusqlite::Connection) -> Vec<AgentGoal>
             status: GoalStatus::Discovered,
             priority: 0.7,
             source: ObjectiveSource::SystemTrigger,
+            improvement_target: None,
             expected_value: 1.0,
             risk: 0.5,
             learning_value: 0.2,
@@ -320,6 +324,7 @@ pub fn check_hardware_problems(conn: &rusqlite::Connection) -> Vec<AgentGoal> {
                 status: GoalStatus::Discovered,
                 priority,
                 source: ObjectiveSource::SystemTrigger,
+                improvement_target: None,
                 expected_value: 1.0,
                 risk,
                 learning_value: 0.2,
@@ -400,6 +405,7 @@ pub fn check_stale_components(conn: &rusqlite::Connection) -> Vec<AgentGoal> {
             status: GoalStatus::Discovered,
             priority: 0.5,
             source: ObjectiveSource::SystemTrigger,
+            improvement_target: None,
             expected_value: 1.0,
             risk: 0.1,
             learning_value: 0.3,
@@ -430,6 +436,7 @@ pub fn check_stale_components(conn: &rusqlite::Connection) -> Vec<AgentGoal> {
             status: GoalStatus::Discovered,
             priority: 0.6,
             source: ObjectiveSource::SystemTrigger,
+            improvement_target: None,
             expected_value: 1.0,
             risk: 0.1,
             learning_value: 0.2,
@@ -515,10 +522,90 @@ pub fn check_failed_experiments(conn: &rusqlite::Connection) -> Vec<AgentGoal> {
             status: GoalStatus::Discovered,
             priority: 0.85,
             source: ObjectiveSource::SystemTrigger,
+            improvement_target: None,
             expected_value: 1.0,
             risk: 0.3,
             learning_value: 0.5,
             required_capabilities: vec!["experiment_analysis".to_string(), "debugging".to_string()],
+            dependencies: Vec::new(),
+            deadline: None,
+            execution_history: Vec::new(),
+            completion_state: None,
+            creation_timestamp: Some(chrono::Utc::now()),
+            last_evaluation: None,
+            estimated_cost: None,
+            resource_requirements: Vec::new(),
+        });
+    }
+    goals
+}
+
+// ----------------------------------------------------------------
+// Check 13: Memory inconsistency — Contradicts relations between
+// knowledge items (CoObOpLoop.md §3.3). Relations recorded via the
+// add_knowledge_relation tool with relation_type "contradicts" mean
+// the memory system holds conflicting knowledge; each affected item
+// raises a SystemTrigger objective so the loop can reconcile it.
+// ----------------------------------------------------------------
+
+pub fn check_memory_inconsistency(
+    knowledge_store: Option<&crate::knowledge::KnowledgeStore>,
+) -> Vec<AgentGoal> {
+    let mut goals = Vec::new();
+    let Some(store) = knowledge_store else {
+        tracing::debug!("check_memory_inconsistency: no knowledge store wired; skipped");
+        return goals;
+    };
+    for item in store.get_all() {
+        let contradicts_targets: Vec<uuid::Uuid> = item
+            .relations
+            .iter()
+            .filter(|relation| {
+                matches!(
+                    relation.relation_type,
+                    crate::knowledge::types::RelationType::Contradicts
+                )
+            })
+            .map(|relation| relation.target_id)
+            .collect();
+        if contradicts_targets.is_empty() {
+            continue;
+        }
+        let target_preview = contradicts_targets
+            .iter()
+            .take(5)
+            .map(|target| target.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        goals.push(AgentGoal {
+            id: format!("memory_inconsistency_{}", item.id),
+            probability_of_success: 0.0,
+            title: format!(
+                "Memory inconsistency: {} contradicted relation(s) on \"{}\"",
+                contradicts_targets.len(),
+                item.statement
+            ),
+            description: format!(
+                "Knowledge item {} holds {} Contradicts relation(s){}. The memory system contains conflicting knowledge that needs reconciliation.",
+                item.id,
+                contradicts_targets.len(),
+                if contradicts_targets.len() > 5 {
+                    format!(" (first 5 targets: {target_preview}, ...)")
+                } else {
+                    format!(" (targets: {target_preview})")
+                }
+            ),
+            status: GoalStatus::Discovered,
+            priority: 0.85,
+            source: ObjectiveSource::SystemTrigger,
+            improvement_target: None,
+            expected_value: 1.0,
+            risk: 0.3,
+            learning_value: 0.5,
+            required_capabilities: vec![
+                "knowledge_manager".to_string(),
+                "self_improvement".to_string(),
+            ],
             dependencies: Vec::new(),
             deadline: None,
             execution_history: Vec::new(),

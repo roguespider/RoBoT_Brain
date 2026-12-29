@@ -1,5 +1,5 @@
 use crate::research::errors::ResearchError;
-use crate::research::provider::{SearchProvider, SearchResult, SearchResults, SearchSource};
+use crate::research::provider::{SearchProvider, SearchQuery, SearchResult, SearchResults, SearchSource};
 
 pub struct MockProvider {
     results: Vec<SearchResult>,
@@ -14,17 +14,21 @@ impl MockProvider {
 impl SearchProvider for MockProvider {
     fn search(
         &self,
-        query: &str,
+        query: &SearchQuery,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<SearchResults, ResearchError>> + Send>,
     > {
-        tracing::debug!(query, "Mock search");
-        let results = self.results.clone();
+        let query_text = query.query.clone();
+        tracing::debug!(query = %query_text, "Mock search");
+        // Enforce the caller's result ceiling on the canned rows, exactly as
+        // the live adapters enforce it on provider responses.
+        let mut results = self.results.clone();
+        results.truncate(query.max_results);
         Box::pin(async move {
             Ok(SearchResults {
                 results,
                 provider: "mock".to_string(),
-                query: "mock".to_string(),
+                query: query_text,
                 retrieved_at: chrono::Utc::now(),
             })
         })

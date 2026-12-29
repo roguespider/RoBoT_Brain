@@ -6,7 +6,9 @@
 //! synthesised from the query text (Rule 3 "Source Provenance").
 
 use crate::research::errors::ResearchError;
-use crate::research::provider::{SearchProvider, SearchResult, SearchResults, SearchSource};
+use crate::research::provider::{
+    SearchProvider, SearchQuery, SearchResult, SearchResults, SearchSource,
+};
 use serde::Deserialize;
 
 const PROVIDER: &str = "detect_trends";
@@ -234,18 +236,18 @@ impl Default for DetectTrendsProvider {
 impl SearchProvider for DetectTrendsProvider {
     fn search(
         &self,
-        query: &str,
+        query: &SearchQuery,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<SearchResults, ResearchError>> + Send>,
     > {
-        let query = query.to_string();
+        let query_text = query.query.clone();
         Box::pin(async move {
             // The adapter takes a list of platforms; a free-text query is
             // reported plainly rather than being turned into a fabricated trend.
             Err(ResearchError::ProviderError {
                 provider: PROVIDER.to_string(),
                 message: format!(
-                    "detect_trends takes a list of platforms, not a free-text query (received: {query})"
+                    "detect_trends takes a list of platforms, not a free-text query (received: {query_text})"
                 ),
             })
         })

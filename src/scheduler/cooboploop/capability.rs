@@ -52,7 +52,7 @@ impl std::fmt::Debug for AutonomyLevel {
 }
 
 /// Unique identifier for a capability (§6).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CapabilityId {
     Rust,
     Mcp,
@@ -60,6 +60,25 @@ pub enum CapabilityId {
     SQLite,
     Testing,
     Custom(String),
+}
+
+impl serde::Serialize for CapabilityId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.key())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for CapabilityId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Ok(CapabilityId::from_string(&value))
+    }
 }
 
 /// Assessment of a capability.
@@ -101,7 +120,10 @@ impl CapabilityId {
             "http" => CapabilityId::Http,
             "sqlite" => CapabilityId::SQLite,
             "testing" => CapabilityId::Testing,
-            other => CapabilityId::Custom(other.to_string()),
+            other => match other.strip_prefix("custom:") {
+                Some(rest) => CapabilityId::Custom(rest.to_string()),
+                None => CapabilityId::Custom(other.to_string()),
+            },
         }
     }
 }

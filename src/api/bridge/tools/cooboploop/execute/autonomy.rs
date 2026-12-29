@@ -287,21 +287,38 @@ pub async fn execute_cooboploop_get_pending_external_opportunities(
 }
 
 /// Execute cooboploop_set_autonomous_mode (T11.5)
+///
+/// G11 / doc §16: the PauseAutonomous action is processed on the SHARED
+/// HumanActionHandler (the same Arc<Mutex<>> instance every other human-action
+/// executor appends to, owned by CooboploopToolsHandler and installed into the
+/// loop runner), so the pause audit entry reaches the shared audit log that
+/// get_loop_status reports instead of being discarded with a throwaway handler.
 pub async fn execute_cooboploop_set_autonomous_mode(
     input: CooboploopSetAutonomousModeInput,
     loop_runner: &Arc<Mutex<crate::scheduler::cooboploop::loop_runner_engine::LoopRunner>>,
+    human_handler: &Arc<Mutex<crate::scheduler::cooboploop::human::HumanActionHandler>>,
 ) -> ToolOutput {
     let mut runner = match loop_runner.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
     runner.set_autonomous(input.enabled);
-    // Wire process_with_autonomy_check: process a sample action with autonomy check
-    let mut handler = crate::scheduler::cooboploop::human::HumanActionHandler::new();
-    handler.set_autonomous(input.enabled);
-    let autonomy_check_result = handler.process_with_autonomy_check(
-        crate::scheduler::cooboploop::human::HumanAction::PauseAutonomous,
-    );
+    // G11: record the action on the shared handler. process_with_autonomy_check
+    // runs dispatch(), which writes the single audit entry for this action; the
+    // dispatch arm of PauseAutonomous sets the handler's autonomous flag to
+    // false, so the flag is re-synced with the runner's actual mode afterwards
+    // to keep state_summary() consistent.
+    let autonomy_check_result = {
+        let mut handler = match human_handler.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let result = handler.process_with_autonomy_check(
+            crate::scheduler::cooboploop::human::HumanAction::PauseAutonomous,
+        );
+        handler.set_autonomous(input.enabled);
+        result
+    };
     tracing::debug!("Autonomy check result: {autonomy_check_result}");
     ToolOutput::success(serde_json::json!({
         "message": "Autonomous mode set",

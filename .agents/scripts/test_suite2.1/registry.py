@@ -156,7 +156,7 @@ FULL_REGISTRY = [
         "expected_behavior": "Get workflow enforcement session state",
     },
     # =========================================================================
-    # CoObOpLoop (36 tools)
+    # CoObOpLoop (44 tools)
     # =========================================================================
     {
         "id": "loop_enqueue_goal",
@@ -301,6 +301,14 @@ FULL_REGISTRY = [
         "priority": 2,
         "requires_workflow": True,
         "expected_behavior": "Set the status of a strategic objective",
+    },
+    {
+        "id": "loop_provide_knowledge",
+        "function_name": "cooboploop_provide_knowledge",
+        "category": "CoObOpLoop",
+        "priority": 2,
+        "requires_workflow": True,
+        "expected_behavior": "Submit human-provided knowledge to the system",
     },
     {
         "id": "loop_start_loop",

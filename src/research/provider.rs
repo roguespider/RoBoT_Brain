@@ -16,6 +16,11 @@ pub enum SearchSource {
 }
 
 /// Search query parameters
+///
+/// The bounds a provider must enforce: `max_results` caps the result list,
+/// `language`/`region` filter where the underlying provider API exposes such a
+/// filter. The trait method takes this struct so no provider can ignore the
+/// bounds a caller asked for.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SearchQuery {
     /// The search query string
@@ -28,6 +33,28 @@ pub struct SearchQuery {
     pub language: Option<String>,
     /// Optional region filter
     pub region: Option<String>,
+}
+
+impl SearchQuery {
+    /// Spec default for `max_results` (research_engine.md: "Default 10,
+    /// bounded by context").
+    pub const DEFAULT_MAX_RESULTS: usize = 10;
+
+    /// Construct a query with an explicit result ceiling and no language or
+    /// region filter.
+    ///
+    /// The ceiling is clamped to at least one result: a caller that asks for
+    /// zero results gets one, because an empty request is a mistake, not a
+    /// contract.
+    pub fn new(query: impl Into<String>, source: SearchSource, max_results: usize) -> Self {
+        Self {
+            query: query.into(),
+            source,
+            max_results: max_results.max(1),
+            language: None,
+            region: None,
+        }
+    }
 }
 
 /// Search result item
@@ -60,10 +87,13 @@ pub struct SearchResults {
 
 /// Search provider trait for implementing search functionality
 pub trait SearchProvider: Send + Sync {
-    /// Search for the given query and return results
+    /// Search using the bounded query parameters and return results.
+    ///
+    /// Implementations enforce `query.max_results` and, where the underlying
+    /// provider API exposes them, `query.language`/`query.region`.
     fn search(
         &self,
-        query: &str,
+        query: &SearchQuery,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<SearchResults, ResearchError>> + Send>,
     >;

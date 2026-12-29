@@ -99,6 +99,12 @@ pub struct HumanActionHandler {
     /// persisted as a real KnowledgeItem; when absent, the action still
     /// records an audit entry and reports the byte count honestly.
     knowledge_store: Option<Arc<crate::knowledge::KnowledgeStore>>,
+    /// Shared human approval queue (Architecture Chapter 12 "Human
+    /// Approval"). The consumer side: ApproveAction / RejectProposal resolve
+    /// real approval requests submitted by the workflow engine's
+    /// sensitive-action gate. When absent, those actions still record audit
+    /// entries and report honestly that no request was matched.
+    approval_queue: Option<crate::execution::approval::ApprovalQueue>,
 }
 
 /// Audit log entry (§16 / T11.3).
@@ -117,7 +123,16 @@ impl HumanActionHandler {
             last_action: None,
             audit_log: Vec::new(),
             knowledge_store: None,
+            approval_queue: None,
         }
+    }
+
+    /// Wire the shared human approval queue so ApproveAction /
+    /// RejectProposal resolve real approval requests (consumer side of the
+    /// Chapter 12 "Human Approval" gate). Called once from the MCP handler
+    /// constructor with the same instance the workflow engine gates on.
+    pub fn set_approval_queue(&mut self, queue: crate::execution::approval::ApprovalQueue) {
+        self.approval_queue = Some(queue);
     }
 
     /// Wire the app's shared knowledge store so the ProvideKnowledge action
@@ -128,45 +143,24 @@ impl HumanActionHandler {
         self.knowledge_store = Some(store);
     }
 
+    /// Pure state setter: dispatch() is the single recorder and writes
+    /// exactly one audit entry per human action, so this setter must not
+    /// push its own entry (that double-counted every set_autonomous_mode
+    /// call and every PauseAutonomous dispatch arm).
     pub fn set_autonomous(&mut self, enabled: bool) {
-        // Wire audit_log by reading it before writing and comparing after
-        let entries_before = self.audit_log.len();
         self.autonomous_enabled = enabled;
-        self.audit_log.push(AuditEntry {
-            action: format!("set_autonomous({})", enabled),
-            actor: "system".to_string(),
-            timestamp: chrono::Utc::now(),
-            result: "configured".to_string(),
-        });
-        let entries_after = self.audit_log.len();
-        if entries_after != entries_before + 1 {
-            tracing::warn!(
-                "audit_log invariant violated: expected {} entries, got {}",
-                entries_before + 1,
-                entries_after
-            );
-        }
     }
 
     pub fn is_autonomous(&self) -> bool {
         self.autonomous_enabled
     }
 
-    pub fn process(&mut self, action: HumanAction) {
-        self.last_action = Some(action.clone());
-        self.audit_log.push(AuditEntry {
-            action: format!("{action}"),
-            actor: "human".to_string(),
-            timestamp: chrono::Utc::now(),
-            result: "processed".to_string(),
-        });
-    }
-
-    /// Wire autonomous_enabled by checking state in process.
+    /// Run one human action through the full dispatch flow and report the
+    /// handler's autonomy state before dispatch. dispatch() is the single
+    /// recorder: it writes exactly one audit entry per action, so this
+    /// wrapper adds no second entry of its own.
     pub fn process_with_autonomy_check(&mut self, action: HumanAction) -> String {
         let autonomous = self.is_autonomous();
-        self.process(action.clone());
-        // Wire dispatch: also run the full dispatch flow with actor
         let dispatch_result = self.dispatch(action, "human", None, None);
         format!("autonomous={autonomous} dispatch={dispatch_result}")
     }
@@ -234,12 +228,34 @@ impl HumanActionHandler {
                     "priority_modification_requested_no_queue".to_string()
                 }
             }
-            HumanAction::ApproveAction { action_id } => {
-                format!("action_approved_and_recorded: {action_id}")
-            }
-            HumanAction::RejectProposal { proposal_id } => {
-                format!("proposal_rejected_and_recorded: {proposal_id}")
-            }
+            HumanAction::ApproveAction { action_id } => match &self.approval_queue {
+                Some(queue) => {
+                    if queue.approve(&action_id) {
+                        format!(
+                            "action_approved_and_recorded: {action_id} (approval request resolved)"
+                        )
+                    } else {
+                        format!(
+                            "action_approved_and_recorded: {action_id} (no pending approval request matched)"
+                        )
+                    }
+                }
+                None => format!("action_approved_and_recorded: {action_id}"),
+            },
+            HumanAction::RejectProposal { proposal_id } => match &self.approval_queue {
+                Some(queue) => {
+                    if queue.reject(&proposal_id) {
+                        format!(
+                            "proposal_rejected_and_recorded: {proposal_id} (approval request resolved)"
+                        )
+                    } else {
+                        format!(
+                            "proposal_rejected_and_recorded: {proposal_id} (no pending approval request matched)"
+                        )
+                    }
+                }
+                None => format!("proposal_rejected_and_recorded: {proposal_id}"),
+            },
             HumanAction::ProvideKnowledge { content } => {
                 if content.is_empty() {
                     "knowledge_submission_failed: empty content".to_string()
@@ -324,7 +340,7 @@ impl HumanActionHandler {
                 "autonomous_paused".to_string()
             }
         };
-        self.process(action_clone);
+        self.last_action = Some(action_clone);
         let entry = AuditEntry {
             action: action_name,
             actor: actor.to_string(),
