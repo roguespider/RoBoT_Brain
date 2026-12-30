@@ -4,8 +4,10 @@
 //! and health checking for the RoBoT cognitive architecture.
 
 pub mod bootstrap_manager;
+pub mod commands;
 pub mod dependency_graph;
 pub mod health_check;
+pub mod output;
 pub mod shutdown;
 pub mod startup;
 

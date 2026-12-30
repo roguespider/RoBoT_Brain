@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::data_contracts::metadata::Metadata;
 
-pub mod action_node;
 pub mod action_types;
+pub mod approval;
 pub mod graph;
 pub mod isolation;
 pub mod lifecycle;
@@ -163,10 +163,24 @@ impl ExecutionStep {
 }
 
 /// Retry policy for execution retries.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Single retry-policy type for the crate: used by [`execute_with_retry`]
+/// (skills path) and carried by every `WorkflowStep`
+/// (`crate::execution::workflows::engine::types::WorkflowStep`), replacing
+/// the former inline `max_retries` field duplicate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetryPolicy {
     pub max_retries: u32,
     pub backoff_ms: u64,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 3,
+            backoff_ms: 100,
+        }
+    }
 }
 
 /// Execution error types.
@@ -465,6 +479,9 @@ pub fn execution_result_to_experience(
 
     let success = result.success;
     let mastery = result.new_mastery;
+    // Baseline confidence the learning engine adjusts from; recorded both in
+    // the experience's corrections (§15 / T10.8) and the LearningUpdate below.
+    let old_confidence = 0.5_f32;
     let evidence_uuid = Uuid::new_v4();
 
     let score = crate::experience::types::ExperienceScore {
@@ -507,7 +524,10 @@ pub fn execution_result_to_experience(
         confidence: mastery,
         lessons_learned: Vec::new(),
         objective: format!("Execute plan {}", request.plan_id),
-        initial_assumptions: Vec::new(),
+        // §15 / T10.2: the planner's pre-execution expectations (Architecture
+        // Ch 12.5 expected_results) ARE the initial assumptions this execution
+        // operated under; empty when the planner declared none.
+        initial_assumptions: request.expected_results.clone(),
         plan: request.plan_id.clone(),
         actions: request.actions.clone(),
         tools_used: Vec::new(),
@@ -517,7 +537,12 @@ pub fn execution_result_to_experience(
         } else {
             Vec::new()
         },
-        corrections: Vec::new(),
+        // §15 / T10.8: the confidence correction the learning engine applies
+        // to this skill as a result of this execution (old -> new) — the same
+        // adjustment the LearningUpdate below encodes.
+        corrections: vec![format!(
+            "learning confidence correction: {old_confidence:.2} -> {mastery:.2}"
+        )],
         successful_strategies: if success {
             vec!["standard_execution".to_string()]
         } else {
@@ -558,7 +583,7 @@ pub fn execution_result_to_experience(
             "execution_failure"
         },
     )
-    .with_old_confidence(0.5)
+    .with_old_confidence(old_confidence)
     .with_new_confidence(mastery);
 
     // Integrate execution with memory retrieval and update (Architecture Ch 12 + Ch 8)
@@ -628,13 +653,12 @@ pub fn update_memory_from_execution(
 /// Wire pipeline functions to eliminate dead-code warnings.
 pub fn wire_pipeline() {
     use crate::execution::pipeline::{
-        CognitivePipeline, CognitiveStage, LifecyclePipeline, LifecycleStep, PipelineError,
-        PipelineExecution, PipelineTrace, contract_for_step, run_pipeline, validate_contract_chain,
+        CognitivePipeline, LifecyclePipeline, LifecycleStep, PipelineError, PipelineExecution,
+        PipelineTrace, contract_for_step, run_pipeline, validate_contract_chain,
         verify_context_assembly_order, verify_pipeline_order, wire_all_subsystems,
     };
     // Exercise pipeline types and functions
     let stage = LifecycleStep::Observation;
-    let cstage = CognitiveStage::Input;
     let trace = PipelineTrace {
         completed_steps: Vec::new(),
         step_results: std::collections::HashMap::new(),
@@ -659,7 +683,7 @@ pub fn wire_pipeline() {
     let gem = cp.get_execution_mut(&cid).is_some();
     // Wire pipeline execution
     let mut pe = PipelineExecution::new("wire");
-    pe.advance(CognitiveStage::Input, "test");
+    pe.advance(LifecycleStep::Observation, "test");
     // Verify no PipelineError variants are dead
     let err = PipelineError::NotFound;
     let err2 = PipelineError::InvalidSequence;
@@ -676,9 +700,8 @@ pub fn wire_pipeline() {
     let stage_results = pe.stage_results.len();
     // Log pipeline wiring status
     tracing::debug!(
-        "Pipeline functions wired: stage={:?} cstage={:?} order={:?} context={} corr_len={} contract={:?}",
+        "Pipeline functions wired: stage={:?} order={:?} context={} corr_len={} contract={:?}",
         stage,
-        cstage,
         order,
         context,
         corr_len,

@@ -87,7 +87,10 @@ pub struct WorkflowStep {
     pub action: String,
     pub parameters: HashMap<String, String>,
     pub retry_count: u32,
-    pub max_retries: u32,
+    /// Retry behavior for this step — the crate's single retry-policy type
+    /// ([`crate::execution::RetryPolicy`]), replacing the former inline
+    /// `max_retries` field duplicate.
+    pub retry_policy: crate::execution::RetryPolicy,
     pub timeout_seconds: u64,
     /// Step IDs that must complete successfully before this step can run
     pub depends_on: Vec<String>,
@@ -126,6 +129,9 @@ pub struct WorkflowEngine {
     pub(crate) database: Option<Arc<crate::database::sqlite::SqliteDatabase>>,
     pub(crate) coordinator: Option<Arc<crate::experience::coordinator::ExperienceCoordinator>>,
     pub(crate) memory_retrieval: Option<Arc<MemoryRetrieval>>,
+    /// Human approval queue gating sensitive step actions (Architecture
+    /// Chapter 12 "Human Approval"). None = gating not installed.
+    pub(crate) approval_queue: Option<crate::execution::approval::ApprovalQueue>,
 }
 
 /// Experience record for learning from workflow execution
@@ -325,6 +331,7 @@ impl Clone for WorkflowEngine {
             database: self.database.clone(),
             coordinator: self.coordinator.clone(),
             memory_retrieval: self.memory_retrieval.clone(),
+            approval_queue: self.approval_queue.clone(),
         }
     }
 }

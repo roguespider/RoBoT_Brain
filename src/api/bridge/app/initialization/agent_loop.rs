@@ -50,6 +50,8 @@ pub struct AgentLoopSystems {
     pub storage: StorageArchitecture,
     /// Unified Memory Engine: wraps all memory subsystems (Architecture §8-9).
     pub memory_engine: Arc<MemoryEngine>,
+    /// External configuration loaded at startup (Architecture Chapter 31).
+    pub config: crate::config::Config,
 }
 
 /// Create the goal-driven agent loop and the App struct.
@@ -75,6 +77,7 @@ pub fn create_app(systems: AgentLoopSystems) -> App {
         worker_system,
         storage,
         memory_engine,
+        config,
     } = systems;
     // Context Engine: assemble temporary cognitive environments
     // (Architecture Chapter 7). Wire database and knowledge store.
@@ -126,5 +129,6 @@ pub fn create_app(systems: AgentLoopSystems) -> App {
         storage: std::sync::Mutex::new(storage),
         worker_system,
         memory_engine,
+        config,
     }
 }

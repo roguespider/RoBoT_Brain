@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use crate::api::bridge::tools::ToolOutput;
+use crate::common::data_contracts::adapters;
+use crate::common::data_contracts::contract_validator::ContractValidator;
 use crate::planning::engine::{Plan, PlanStatus, Planner};
 
 /// Tool: Create a new plan
@@ -272,6 +274,23 @@ pub async fn execute_create_plan(input: CreatePlanInput, planner: &Arc<Planner>)
     match planner.create_plan(&input.goal).await {
         Ok(plan) => {
             let plan_json = plan_to_json(&plan);
+            // Chapter 5.8 plan contract: adapt the planner's Plan into the
+            // canonical contract on the live request path and consume it
+            // through the validator (Chapter 5.2).
+            let plan_contract = adapters::plan_from_legacy(&plan);
+            let plan_contract_valid =
+                ContractValidator::all_valid(&ContractValidator::validate_contract(
+                    &plan_contract.metadata.version,
+                    &plan_contract.metadata.correlation_id,
+                    &plan_contract.metadata.source,
+                    plan_contract.confidence,
+                ));
+            tracing::debug!(
+                plan_contract_goal = %plan_contract.goal,
+                plan_contract_steps = plan_contract.steps.len(),
+                plan_contract_valid,
+                "plan contract produced for create_plan request path"
+            );
             let id = plan_json
                 .get("id")
                 .cloned()

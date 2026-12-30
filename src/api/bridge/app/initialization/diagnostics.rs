@@ -1,16 +1,13 @@
 // src/bridge/app/initialization/diagnostics.rs
 //! Explicit subsystem diagnostics (P2-001A/B/C).
 //!
-//! Production startup (`App::new` / `App::run`) initializes production
-//! systems only. All subsystem self-tests / lifecycle probes live here and
-//! run exclusively when the user explicitly requests diagnostics via the
-//! `robot diagnose` CLI command. This preserves existing test coverage
-//! (P2-001B) while removing probe pollution from production startup (P2-001A).
-//!
-//! Production startup (`App::new` / `App::run`) initializes production
-//! systems only. All subsystem self-tests / lifecycle probes live here and
-//! run exclusively when the user explicitly requests diagnostics via the
-//! `robot diagnose` CLI command.
+//! All subsystem self-tests / lifecycle probes live here. They run once at
+//! the start of serving (`App::run`, after the app is fully built) as part
+//! of the deployment lifecycle audit (Architecture Chapter 31: Startup
+//! diagnostics), and they remain available on demand via the
+//! `robot diagnose` CLI command. Production system construction in
+//! `App::new` itself stays probe-free (P2-001A), and the suite preserves
+//! existing test coverage (P2-001B).
 
 /// Aggregate result from running all subsystem diagnostics.
 pub struct DiagnosticResult {

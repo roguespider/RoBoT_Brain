@@ -17,6 +17,30 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::database::sqlite::SqliteDatabase;
+use crate::security::trust::{TRUST_DECAY_RATE, decay_all_trust};
+
+/// Maximum number of experience memories scanned per pattern-learning run.
+///
+/// Bounds the work one maintenance cycle performs so a large experience store
+/// cannot make a single scheduled task unbounded; newest-first ordering is
+/// applied by the query layer.
+const PATTERN_LEARNING_SCAN_LIMIT: usize = 1000;
+
+/// Confidence floor below which a learned item is considered stale.
+const STALE_CONFIDENCE_THRESHOLD: f32 = 0.3;
+
+/// Maximum age (in hours) of the last persisted confidence update before a
+/// learned item is considered stale (7 days).
+const STALE_MAX_AGE_HOURS: u64 = 168;
+
+/// Confidence decay rate applied per hour of staleness: 1/168 per hour
+/// halves an item's confidence once per week of staleness (matching the
+/// decay formula documented in `src/learning/confidence.rs`).
+const CONFIDENCE_DECAY_RATE: f32 = 1.0 / 168.0;
+
+/// Success-rate floor at or above which a persisted learning pattern is
+/// considered mature enough to influence future work.
+const PATTERN_MATURITY_THRESHOLD: f32 = 0.5;
 
 /// Types of maintenance tasks the worker can execute.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +53,14 @@ pub enum MaintenanceTaskType {
     Checkpoint,
     /// Analyze past patterns for learning insights.
     PatternLearning,
+    /// Decay and refresh stale learned-item confidence values.
+    ConfidenceMaintenance,
+    /// Apply §25.18 multiplicative decay to actor trust scores and persist
+    /// the decayed values (Architecture §25.3/§25.18).
+    TrustDecay,
+    /// Apply configuration hot reload (Architecture §29.21: logging level,
+    /// worker priority).
+    ConfigHotReload,
     /// Clean up orphaned records.
     OrphanCleanup,
     /// Integrity check of the database.
@@ -42,6 +74,9 @@ impl std::fmt::Display for MaintenanceTaskType {
             Self::DataAging => write!(f, "DataAging"),
             Self::Checkpoint => write!(f, "Checkpoint"),
             Self::PatternLearning => write!(f, "PatternLearning"),
+            Self::ConfidenceMaintenance => write!(f, "ConfidenceMaintenance"),
+            Self::TrustDecay => write!(f, "TrustDecay"),
+            Self::ConfigHotReload => write!(f, "ConfigHotReload"),
             Self::OrphanCleanup => write!(f, "OrphanCleanup"),
             Self::IntegrityCheck => write!(f, "IntegrityCheck"),
         }
@@ -141,17 +176,42 @@ impl MaintenanceWorker {
                 MaintenanceTaskType::DataAging,
                 MaintenanceTaskType::Checkpoint,
                 MaintenanceTaskType::PatternLearning,
+                MaintenanceTaskType::ConfidenceMaintenance,
+                MaintenanceTaskType::TrustDecay,
+                MaintenanceTaskType::ConfigHotReload,
             ],
         }
     }
 
     /// Execute all scheduled maintenance tasks.
+    ///
+    /// Every task outcome is persisted to the `worker_events` table
+    /// (Architecture §27.10 trace storage) under one correlation ID per run;
+    /// an event-persistence failure is logged, never allowed to fail the run.
     pub fn run_all_scheduled(&mut self, db: &SqliteDatabase) -> Result<Vec<MaintenanceResult>> {
         let conn = db.connection()?;
+        let correlation_id = maintenance_task_id();
         let tasks: Vec<MaintenanceTaskType> = self.scheduled_tasks.clone();
         let mut results = Vec::new();
         for task_type in tasks {
             let result = self.execute_task(task_type, &conn)?;
+            let task_label = result.task_type.to_string();
+            let payload = serde_json::json!({
+                "task_type": task_label,
+                "success": result.success,
+                "message": result.message,
+                "records_affected": result.records_affected,
+                "duration_ms": result.duration_ms,
+            });
+            if let Err(e) = crate::database::repositories::insert_worker_event(
+                &conn,
+                "maintenance",
+                &task_label,
+                &correlation_id,
+                &payload.to_string(),
+            ) {
+                tracing::warn!(error = %e, "Failed to persist worker event");
+            }
             results.push(result);
         }
         Ok(results)
@@ -170,12 +230,20 @@ impl MaintenanceWorker {
             MaintenanceTaskType::DataAging => self.task_data_aging(conn)?,
             MaintenanceTaskType::Checkpoint => self.task_checkpoint(conn)?,
             MaintenanceTaskType::PatternLearning => self.task_pattern_learning(conn)?,
+            MaintenanceTaskType::ConfidenceMaintenance => self.task_confidence_maintenance(conn)?,
+            MaintenanceTaskType::TrustDecay => self.task_trust_decay(conn)?,
+            MaintenanceTaskType::ConfigHotReload => self.task_config_hot_reload()?,
             MaintenanceTaskType::OrphanCleanup => self.task_orphan_cleanup(conn)?,
             MaintenanceTaskType::IntegrityCheck => self.task_integrity_check(conn)?,
         };
 
         let duration_ms = (chrono::Utc::now().timestamp_millis() - start).max(0) as u64;
-        tracing::debug!(task = %task_type, duration_ms, "Maintenance task completed");
+        tracing::debug!(
+            target: "runtime",
+            task = %task_type,
+            duration_ms,
+            "Maintenance task completed"
+        );
 
         if success {
             self.tasks_completed += 1;
@@ -193,6 +261,7 @@ impl MaintenanceWorker {
         };
         self.last_result = Some(result.clone());
         tracing::debug!(
+            target: "runtime",
             "Maintenance task {}: success={} records={}",
             result.task_type,
             result.success,
@@ -234,18 +303,140 @@ impl MaintenanceWorker {
         ))
     }
 
-    /// Pattern learning: analyze past work for improvement opportunities.
+    /// Pattern learning: discover recurring patterns from recorded experiences.
+    ///
+    /// Groups experience memories by type and outcome via
+    /// [`crate::experience::pattern_discovery::discover_patterns_from_memories`]`
+    /// (Architecture §23.6.5 pattern learning, §10.2 pattern discovery),
+    /// persists each discovered pattern into the `learning_patterns` table so
+    /// pattern knowledge survives across restarts, and reports how many
+    /// persisted patterns are mature enough to influence future work.
     fn task_pattern_learning(&self, conn: &Connection) -> Result<(bool, String, u64)> {
-        let mut stmt = conn.prepare("SELECT COUNT(*) FROM experience_schema")?;
-        let count: i64 = stmt.query_row([], |row| row.get(0))?;
+        let discovered = crate::experience::pattern_discovery::discover_patterns_from_memories(
+            conn,
+            PATTERN_LEARNING_SCAN_LIMIT,
+        )?;
+        // Persist each discovered pattern so it survives restarts and can be
+        // queried by maturity. The pattern's success rate is the average
+        // confidence of the experiences that formed it.
+        for pattern in &discovered {
+            let learning_pattern = crate::learning::patterns::Pattern {
+                id: pattern.id.clone(),
+                context_signature: pattern.category.clone(),
+                frequency: pattern.count as u32,
+                success_rate: pattern.avg_confidence,
+                actions: vec![pattern.description.clone()],
+            };
+            crate::learning::patterns::insert_pattern(conn, &learning_pattern)?;
+        }
+        let mature_patterns =
+            crate::learning::patterns::get_patterns(conn, PATTERN_MATURITY_THRESHOLD)?;
+        let experiences_analyzed: usize = discovered.iter().map(|pattern| pattern.count).sum();
         Ok((
             true,
             format!(
-                "Pattern learning completed; analyzed {} past work records",
-                count
+                "Pattern learning completed; discovered {} patterns across {} experiences; {} mature patterns available",
+                discovered.len(),
+                experiences_analyzed,
+                mature_patterns.len()
             ),
-            count as u64,
+            experiences_analyzed as u64,
         ))
+    }
+
+    /// Confidence maintenance: decay and refresh stale learned items.
+    ///
+    /// Retrieves stale items via [`crate::learning::confidence::get_stale_items`]`
+    /// (latest persisted confidence below the floor AND older than the age
+    /// bound), applies time-based decay via
+    /// [`crate::learning::confidence::decay_confidence`], and persists the
+    /// decayed value via [`crate::learning::confidence::update_confidence`]`
+    /// so future reads observe the decayed confidence.
+    fn task_confidence_maintenance(&self, conn: &Connection) -> Result<(bool, String, u64)> {
+        let stale_items = crate::learning::confidence::get_stale_items(
+            conn,
+            STALE_CONFIDENCE_THRESHOLD,
+            STALE_MAX_AGE_HOURS,
+        )?;
+        let mut decayed_count = 0u64;
+        for (item_id, age_hours) in &stale_items {
+            let decayed = crate::learning::confidence::decay_confidence(
+                conn,
+                item_id,
+                *age_hours,
+                CONFIDENCE_DECAY_RATE,
+            );
+            crate::learning::confidence::update_confidence(conn, item_id, decayed)?;
+            decayed_count += 1;
+        }
+        Ok((
+            true,
+            format!(
+                "Confidence maintenance completed; decayed {} stale items",
+                decayed_count
+            ),
+            decayed_count,
+        ))
+    }
+
+    /// Trust decay: apply §25.18 multiplicative decay to every registered
+    /// actor trust score and persist the decayed values so trust decay
+    /// survives restarts (Architecture §25.3/§25.18).
+    fn task_trust_decay(&self, conn: &Connection) -> Result<(bool, String, u64)> {
+        let decayed = decay_all_trust(TRUST_DECAY_RATE);
+        let mut persisted = 0u64;
+        for score in &decayed {
+            crate::database::repositories::upsert_trust_score(
+                conn,
+                &score.target_id,
+                &score.domain,
+                score.score,
+            )?;
+            persisted += 1;
+        }
+        Ok((
+            true,
+            format!("Trust decay applied to {} actor score(s)", persisted),
+            persisted,
+        ))
+    }
+
+    /// Configuration hot reload (Architecture §29.21): when the watched
+    /// configuration file changed, apply the documented hot-reloadable
+    /// behaviors — logging level and worker priority. Rejected behaviors are
+    /// reported honestly in the result message instead of being faked.
+    fn task_config_hot_reload(&mut self) -> Result<(bool, String, u64)> {
+        match crate::config::reload_config_if_changed() {
+            Ok(Some(config)) => {
+                let mut rejected: Vec<String> = Vec::new();
+                if let Err(e) = crate::api::bridge::logging::apply_log_level(&config.logging.level)
+                {
+                    rejected.push(format!("logging.level: {e}"));
+                }
+                self.priority = config.runtime.worker_priority.clone();
+                if rejected.is_empty() {
+                    Ok((
+                        true,
+                        format!(
+                            "Configuration hot reload applied; worker priority set to '{}'",
+                            self.priority
+                        ),
+                        1,
+                    ))
+                } else {
+                    Ok((
+                        false,
+                        format!(
+                            "Configuration hot reload partially applied; rejected: {}",
+                            rejected.join("; ")
+                        ),
+                        0,
+                    ))
+                }
+            }
+            Ok(None) => Ok((true, "No configuration change detected".to_string(), 0)),
+            Err(e) => Ok((false, format!("Configuration hot reload failed: {e}"), 0)),
+        }
     }
 
     /// Orphan cleanup: find and archive records with no parent references.
@@ -299,6 +490,8 @@ pub struct MaintenanceScheduler {
     worker: MaintenanceWorker,
     /// Interval between maintenance runs (seconds).
     pub interval_secs: u64,
+    /// When the last maintenance run executed.
+    last_run: Option<std::time::Instant>,
 }
 
 impl Default for MaintenanceScheduler {
@@ -313,6 +506,7 @@ impl MaintenanceScheduler {
         Self {
             worker: MaintenanceWorker::new(),
             interval_secs: 3600, // Run every hour by default
+            last_run: None,
         }
     }
 
@@ -321,15 +515,29 @@ impl MaintenanceScheduler {
         Self {
             worker: MaintenanceWorker::new(),
             interval_secs,
+            last_run: None,
         }
     }
 
     /// Run maintenance tasks.
     pub fn run_maintenance(&mut self, db: &SqliteDatabase) -> Result<Vec<MaintenanceResult>> {
+        if let Some(last) = self.last_run
+            && last.elapsed() < std::time::Duration::from_secs(self.interval_secs)
+        {
+            tracing::debug!(
+                target: "runtime",
+                "Maintenance skipped (last run {}s ago, interval {}s)",
+                last.elapsed().as_secs(),
+                self.interval_secs
+            );
+            return Ok(Vec::new());
+        }
         tracing::info!(
+            target: "runtime",
             "Running scheduled maintenance (interval={}s)",
             self.interval_secs
         );
+        self.last_run = Some(std::time::Instant::now());
         self.worker.run_all_scheduled(db)
     }
 

@@ -37,3 +37,32 @@ pub async fn record_trace(
     tracing::debug!(trace_id = trace_id_hex, "Architecture trace recorded");
     Ok(())
 }
+
+/// Record a deployment lifecycle trace (Architecture Chapter 31) from a
+/// plain database handle.
+///
+/// [`record_trace`] requires an `Arc` handle; deployment lifecycle paths
+/// (bootstrap step completion, startup diagnostics, graceful shutdown)
+/// hold a plain `&SqliteDatabase`, so this variant inserts directly. All
+/// deployment events share the `deployment-lifecycle` trace id so a full
+/// start/stop cycle can be audited as one sequence.
+pub async fn record_deployment_trace(
+    db: &SqliteDatabase,
+    function_name: &str,
+    data_flow: &str,
+    trace_id: &str,
+) -> Result<()> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let conn = db.connection()?;
+    insert_architecture_trace(
+        &conn,
+        &id,
+        function_name,
+        "deployment lifecycle",
+        "database",
+        data_flow,
+        trace_id,
+    )?;
+    tracing::debug!(trace_id = %id, "Deployment lifecycle trace recorded");
+    Ok(())
+}

@@ -5,33 +5,74 @@
 // - v2: Events, reputations, and scheduled tasks (migrations 004-006)
 // - v3: Lineage, hypothesis engine, and memory graph (migrations 007-009)
 // - v4: Hierarchical memory storage (migrations 010+)
+// - convergence: Appendix B schema drift closure (migration 34,
+//   schema_convergence: spec-domain tables, memory_nodes, legacy drops)
+// - planning_state: durable PlanningState snapshot (migration 35)
+// - objective_improvement_target: objectives.improvement_target column
+//   (migration 36, CoObOpLoop.md §3.5 self-improvement taxonomy)
 
 use anyhow::Result;
 use rusqlite::Connection;
 
+use crate::database::schema;
 use crate::database::sqlite::SqliteDatabase;
 
 pub mod advanced_features;
 pub mod cognitive_observability;
+pub mod configuration;
 pub mod cooboploop;
+pub mod cooboploop_schema;
 pub mod core_data_storage;
 pub mod experience_workflow_confidence;
 pub mod hierarchical_memory;
 pub mod job_queue;
 pub mod knowledge_graph;
+pub mod learning_patterns;
 pub mod memory_contract;
 pub mod new_subsystems_v16;
+pub mod objective_improvement_target;
+pub mod planning_state;
 pub mod scheduling;
+pub mod schema_convergence;
 pub mod security;
+pub mod split_ai_model;
+pub mod split_architecture_trace;
+pub mod split_conversation;
+pub mod split_diagnostics;
+pub mod split_execution;
+pub mod split_planning;
+pub mod split_tool;
 pub mod subsystems_v18;
+pub mod system_metadata;
 pub mod tracking;
+pub mod validation;
 pub mod worker_coordination;
 
 /// Run all pending migrations.
 pub fn run(database: &SqliteDatabase) -> Result<()> {
     let conn = database.connection()?;
 
-    run_migrations(&conn)
+    run_migrations(&conn)?;
+
+    // Appendix B schema contract check: log any core table the migration
+    // sequence failed to produce. An empty missing list means the live
+    // schema matches the spec's Appendix B core table set.
+    let missing_tables = schema::verify_core_schema(&conn)?;
+    if missing_tables.is_empty() {
+        tracing::info!(
+            schema_version = schema::SCHEMA_VERSION,
+            core_table_count = schema::CORE_TABLES.len(),
+            "Appendix B core schema verified"
+        );
+    } else {
+        tracing::warn!(
+            schema_version = schema::SCHEMA_VERSION,
+            missing_tables = ?missing_tables,
+            "Appendix B core schema verification found missing tables"
+        );
+    }
+
+    Ok(())
 }
 
 /// Execute migration sequence.
@@ -41,7 +82,7 @@ fn run_migrations(conn: &Connection) -> Result<()> {
     let mut version = current_version(conn)?;
 
     // Run all pending migrations sequentially
-    while version < 21 {
+    while version < 36 {
         match version {
             0..=2 => {
                 core_data_storage::run(conn)?;
@@ -99,6 +140,66 @@ fn run_migrations(conn: &Connection) -> Result<()> {
             20 => {
                 worker_coordination::run(conn)?;
                 version = 21;
+            }
+            21 => {
+                system_metadata::run(conn)?;
+                version = 22;
+            }
+            22 => {
+                configuration::run(conn)?;
+                version = 23;
+            }
+            23 => {
+                split_conversation::run(conn)?;
+                version = 24;
+            }
+            24 => {
+                split_planning::run(conn)?;
+                version = 25;
+            }
+            25 => {
+                split_execution::run(conn)?;
+                version = 26;
+            }
+            26 => {
+                split_ai_model::run(conn)?;
+                version = 27;
+            }
+            27 => {
+                split_tool::run(conn)?;
+                version = 28;
+            }
+            28 => {
+                split_architecture_trace::run(conn)?;
+                version = 29;
+            }
+            29 => {
+                split_diagnostics::run(conn)?;
+                version = 30;
+            }
+            30 => {
+                learning_patterns::run(conn)?;
+                version = 31;
+            }
+            31 => {
+                validation::run(conn)?;
+                version = 32;
+            }
+            32 => {
+                cooboploop_schema::run(conn)?;
+                version = 33;
+            }
+            33 => {
+                schema_convergence::run(conn)?;
+                version = 34;
+            }
+            34 => {
+                planning_state::run(conn)?;
+                version = 35;
+            }
+            35 => {
+                objective_improvement_target::run(conn)?;
+                version = 36;
             }
             _ => break,
         }

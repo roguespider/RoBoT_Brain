@@ -56,7 +56,10 @@ pub fn parse_memory_layer(value: &str) -> MemoryLayer {
 pub fn parse_time(value: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(value)
         .map(|t| t.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now())
+        .unwrap_or_else(|e| {
+            tracing::debug!("RFC3339 timestamp parse failed; using current time: {e}");
+            Utc::now()
+        })
 }
 
 /// Convert bytes to f32 vector (for embeddings)

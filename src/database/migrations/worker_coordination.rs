@@ -9,6 +9,7 @@ pub fn run(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "
         -- §23.8: SQLite worker coordination tables
+        -- Live writer: src/workers/mod.rs:218 (BackgroundWorkerSystem::process_tasks)
         CREATE TABLE IF NOT EXISTS worker_tasks (
             id TEXT PRIMARY KEY,
             task_type TEXT NOT NULL,
@@ -23,6 +24,7 @@ pub fn run(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_worker_tasks_status ON worker_tasks(status);
         CREATE INDEX IF NOT EXISTS idx_worker_tasks_type ON worker_tasks(task_type);
 
+        -- Live writer: src/workers/mod.rs:218 (BackgroundWorkerSystem::process_tasks)
         CREATE TABLE IF NOT EXISTS worker_status (
             worker_name TEXT PRIMARY KEY,
             state TEXT NOT NULL,
@@ -30,6 +32,7 @@ pub fn run(conn: &Connection) -> Result<()> {
             current_task TEXT
         );
 
+        -- Live writer: src/workers/mod.rs:218 (BackgroundWorkerSystem::process_tasks)
         CREATE TABLE IF NOT EXISTS worker_history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             task_id TEXT NOT NULL,
@@ -43,6 +46,7 @@ pub fn run(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_worker_history_worker ON worker_history(worker);
         CREATE INDEX IF NOT EXISTS idx_worker_history_timestamp ON worker_history(timestamp);
 
+        -- Live writer: src/workers/mod.rs:218 (BackgroundWorkerSystem::process_tasks)
         CREATE TABLE IF NOT EXISTS worker_errors (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             worker_name TEXT NOT NULL,

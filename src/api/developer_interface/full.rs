@@ -282,13 +282,16 @@ pub fn inspect_strategic_learning() -> StrategicInspectionResult {
             }
         }
     }
-    // Count completed experiences.
-    if let Ok(completed) = conn.query_row(
-        "SELECT COUNT(*) FROM experiences WHERE outcome = 'solved'",
-        [],
-        |row| row.get::<_, i64>(0),
-    ) {
-        result.set_feedback_count(completed as usize);
+    // Count completed experiences. Experiences are stored in the `memories`
+    // table with the canonical "Experience: " layout (see
+    // crate::experience::layout), so count real memory rows the same way
+    // get_experience_stats does, filtering the parsed outcome from content.
+    if let Ok(memories) = crate::database::queries::search_memory(&conn, "Experience:", 1000) {
+        let completed = memories
+            .iter()
+            .filter(|m| m.content.contains("solved") || m.content.contains("Solved"))
+            .count();
+        result.set_feedback_count(completed);
     }
     // Count pending learning updates.
     if let Ok(pending) = conn.query_row(
@@ -484,9 +487,13 @@ pub fn explore_cognitive_system(target: ExplorerTarget) -> ExplorerResult {
             result.add_detail("Status: connected");
         }
         ExplorerTarget::Experience => {
-            if let Ok(count) = conn.query_row("SELECT COUNT(*) FROM experiences", [], |row| {
-                row.get::<_, i64>(0)
-            }) {
+            // Experiences live in the `memories` table with the canonical
+            // "Experience: " layout (see crate::experience::layout).
+            if let Ok(count) = conn.query_row(
+                "SELECT COUNT(*) FROM memories WHERE content LIKE 'Experience: %'",
+                [],
+                |row| row.get::<_, i64>(0),
+            ) {
                 result.add_detail(&format!("Experiences: {}", count));
             }
             result.add_detail("Status: connected");

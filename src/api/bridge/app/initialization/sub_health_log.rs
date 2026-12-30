@@ -11,8 +11,9 @@ pub async fn log_subsystem_health(app: &App) {
         .hypothesis_engine
         .lock()
         .map(|g| g.get_graph_stats())
-        .unwrap_or_else(
-            |_| crate::experience::hypothesis::support::graph::GraphStats {
+        .unwrap_or_else(|e| {
+            tracing::warn!("Hypothesis engine lock poisoned during health log: {e}");
+            crate::experience::hypothesis::support::graph::GraphStats {
                 node_count: 0,
                 edge_count: 0,
                 support_edges: 0,
@@ -20,8 +21,8 @@ pub async fn log_subsystem_health(app: &App) {
                 depends_edges: 0,
                 related_edges: 0,
                 cycles: 0,
-            },
-        );
+            }
+        });
     tracing::info!(
         "Hypothesis engine ready: {} nodes / {} edges",
         graph_stats.node_count,

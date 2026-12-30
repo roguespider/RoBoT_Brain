@@ -8,10 +8,13 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::bridge::tools::ToolOutput;
+use crate::common::data_contracts::adapters;
+use crate::common::data_contracts::contract_validator::ContractValidator;
 use crate::database::models::MemoryCard;
 use crate::database::queries;
 use crate::database::sqlite::SqliteDatabase;
 use crate::experience::coordinator::ExperienceCoordinator;
+use crate::experience::layout::parse_experience_layout;
 use crate::experience::types::{Experience, ExperienceOutcome, ExperienceType, OutcomeKind};
 use crate::experience::worker_manager::WorkerManager;
 
@@ -354,6 +357,24 @@ pub async fn execute_record_experience(
     let memory = crate::database::models::MemoryCard::from_experience(&processed);
     queries::insert_memory(&conn, &memory)?;
 
+    // Chapter 5.7 ExperienceRecord contract: adapt the processed experience
+    // into the canonical contract on the live request path and consume it
+    // through the validator (Chapter 5.2).
+    let experience_record = adapters::experience_record_from_legacy(&processed);
+    let experience_contract_valid =
+        ContractValidator::all_valid(&ContractValidator::validate_contract(
+            &experience_record.metadata.version,
+            &experience_record.metadata.correlation_id,
+            &experience_record.metadata.source,
+            experience_record.metadata.confidence,
+        ));
+    tracing::debug!(
+        experience_record_id = %experience_record.id,
+        experience_record_success = experience_record.success,
+        experience_contract_valid,
+        "ExperienceRecord contract produced for record_experience request path"
+    );
+
     // Wire evaluate_post_task / post_task_summary: compute summary from processed experience
     let summary = processed.post_task_summary();
 
@@ -438,59 +459,6 @@ pub async fn execute_list_experiences(
 }
 
 /// Execute get experience tool
-/// Convert a Rust enum variant name to the snake_case spelling used by the
-/// tool vocabulary ("ToolExecution" -> "tool_execution").
-fn to_snake_case(name: &str) -> String {
-    let mut out = String::with_capacity(name.len() + 4);
-    for (index, ch) in name.chars().enumerate() {
-        if ch.is_uppercase() {
-            if index > 0 {
-                out.push('_');
-            }
-            out.extend(ch.to_lowercase());
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-/// Parse the fields of an experience stored in the memory table.
-///
-/// The layout is produced by `MemoryCard::from_experience`:
-///   line 1: "Experience: {title}"
-///   line 2: {description}
-///   line 3: "(outcome: ..., type: ..., committed: ..., archived: ..., evidence_count: ...)"
-fn parse_experience_memory(content: &str) -> (String, String, String, String) {
-    let mut lines = content.lines();
-    let first = lines.next().unwrap_or_default();
-    let title = first
-        .strip_prefix("Experience: ")
-        .unwrap_or(first)
-        .to_string();
-    let description = lines.next().unwrap_or_default().to_string();
-    let metadata = lines.next().unwrap_or_default();
-    let outcome = metadata
-        .split("outcome: ")
-        .nth(1)
-        .and_then(|rest| rest.split(',').next())
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let experience_type = metadata
-        .split("type: ")
-        .nth(1)
-        .and_then(|rest| rest.split(',').next())
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    // The stored type is the Rust enum name ("ToolExecution"); the tool
-    // vocabulary is snake_case ("tool_execution").
-    let experience_type = to_snake_case(&experience_type);
-    (title, description, outcome, experience_type)
-}
-
-/// Execute get experience tool
 ///
 /// Resolves the three experience-like records a caller can hold an id for:
 /// experiences (stored as memories), observations and reflections. The contract
@@ -506,18 +474,23 @@ pub async fn execute_get_experience(
     let memory = queries::get_memory(&conn, uuid)?;
 
     if let Some(m) = memory {
-        // Experiences carry a structured content layout; other
-        // experience-like records (reflections) store their body directly.
+        // Experiences carry a structured content layout (parsed by the
+        // shared experience::layout module); other experience-like records
+        // (reflections) store their body directly.
         let (parsed_title, description, outcome, experience_type) =
-            if m.content.starts_with("Experience: ") {
-                parse_experience_memory(&m.content)
-            } else {
-                (
+            match parse_experience_layout(&m.content) {
+                Some(layout) => (
+                    layout.title,
+                    layout.description,
+                    layout.outcome,
+                    layout.experience_type,
+                ),
+                None => (
                     m.title.clone().unwrap_or_default(),
                     m.content.clone(),
                     String::new(),
                     String::new(),
-                )
+                ),
             };
         let title = m.title.clone().unwrap_or(parsed_title);
         return Ok(ToolOutput::success(serde_json::json!({

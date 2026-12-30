@@ -11,7 +11,6 @@ use crate::experience::evolution::EvolutionEngine;
 use crate::experience::hypothesis::HypothesisEngine;
 use crate::experience::metrics::MetricsCollector;
 use crate::experience::reflection::ReflectionEngine;
-use crate::experience::reputation::decay::ReputationDecay;
 use crate::experience::scheduler::{Scheduler, TaskSchedule, TaskType};
 use crate::memory::MemoryRetrieval;
 
@@ -84,8 +83,34 @@ pub async fn setup_scheduler(database: Arc<SqliteDatabase>) -> Result<Arc<Schedu
         )
         .await?;
 
+    // Schedule reputation decay (daily)
+    // Per Architecture §12: stale trust loses weight over time; the handler
+    // applies time-based decay to every tracked reputation and persists it.
+    scheduler
+        .create_task(
+            "reputation_decay",
+            TaskType::ReputationDecay,
+            TaskSchedule::Interval { seconds: 86400 },
+        )
+        .await?;
+
     Ok(scheduler)
 }
+
+/// Reflection task cycles between continuous validation runs.
+///
+/// The reflection task fires every 30 minutes; running the Chapter 30
+/// continuous validation pipeline (§30.24) on every second cycle gives a
+/// production validation cadence of roughly one hour.
+const CONTINUOUS_VALIDATION_EVERY_N_CYCLES: u64 = 2;
+
+/// Importance below which a persisted memory is treated as low-value and
+/// pruned during memory consolidation.
+const PRUNE_IMPORTANCE_THRESHOLD: f32 = 0.3;
+
+/// Maximum age of a persisted memory before it is pruned, in seconds
+/// (90 days).
+const PRUNE_MAX_AGE_SECS: u64 = 90 * 86400;
 
 /// Grouped subsystem handles for registering scheduler task handlers.
 pub struct SchedulerTaskSystems {
@@ -123,12 +148,17 @@ pub async fn register_task_handlers(systems: SchedulerTaskSystems) {
     // drives the ReflectionPipeline (Architecture §10: experience → insight).
     let reflection_engine_clone = reflection_engine.clone();
     let database_reflect = database.clone();
+    // Cycle counter for the periodic continuous validation step (§30.24):
+    // the handler fires on every reflection cycle, and the validator runs
+    // on every CONTINUOUS_VALIDATION_EVERY_N_CYCLES-th cycle.
+    let continuous_validation_cycles = Arc::new(std::sync::atomic::AtomicU64::new(0));
     scheduler
         .register_handler(
             TaskType::Reflection,
             Box::new(move || {
                 let reflection_engine = reflection_engine_clone.clone();
                 let database = database_reflect.clone();
+                let continuous_validation_cycles = continuous_validation_cycles.clone();
                 Box::pin(async move {
                     tracing::info!("Executing scheduled reflection task");
 
@@ -190,6 +220,36 @@ pub async fn register_task_handlers(systems: SchedulerTaskSystems) {
                     let archived = reflection_engine.archive_old(30).await.unwrap_or(0);
                     if archived > 0 {
                         tracing::info!("Archived {} old reflections", archived);
+                    }
+
+                    // Continuous validation (Architecture §30.24): run the
+                    // validation pipeline every Nth reflection cycle so it
+                    // runs in production, not only via MCP.
+                    let cycle_no = continuous_validation_cycles
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        + 1;
+                    if cycle_no.is_multiple_of(CONTINUOUS_VALIDATION_EVERY_N_CYCLES) {
+                        let engine = Arc::new(crate::testing::ValidationEngine::new(
+                            database.clone(),
+                        ));
+                        let validator = crate::testing::ContinuousValidator::new(engine);
+                        match validator.run_cycle() {
+                            Ok(report) => {
+                                tracing::info!(
+                                    "Continuous validation cycle {}: {} checks, {} issues detected, {} candidates created, {} new failures",
+                                    report.cycles_since_start,
+                                    report.checks_run,
+                                    report.issues_detected,
+                                    report.candidates_created,
+                                    report.failures.len()
+                                );
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "Continuous validation cycle {cycle_no} failed: {e}"
+                                );
+                            }
+                        }
                     }
 
                     Ok(())
@@ -337,7 +397,9 @@ pub async fn register_task_handlers(systems: SchedulerTaskSystems) {
         )
         .await;
 
-    // Reputation decay handler - applies time-based reputation decay
+    // Reputation decay handler - applies time-based reputation decay through
+    // the single reputation store (Architecture §12: stale trust loses weight,
+    // 0.001/day).
     let database_reput = database.clone();
     scheduler
         .register_handler(
@@ -347,49 +409,17 @@ pub async fn register_task_handlers(systems: SchedulerTaskSystems) {
                 Box::pin(async move {
                     tracing::debug!("Executing scheduled reputation decay");
 
-                    // Load reputations and apply decay
-                    let reputations = match database.connection() {
-                        Ok(c) => crate::database::queries::list_reputations(&c).unwrap_or_default(),
-                        Err(e) => {
-                            tracing::warn!("Could not open DB for reputation decay: {}", e);
-                            Vec::new()
-                        }
-                    };
-
-                    let mut decayed_count = 0;
-                    for mut reputation in reputations {
-                        let original_score = reputation.score;
-                        reputation.score =
-                            ReputationDecay::apply(reputation.score, reputation.updated_at);
-
-                        if (original_score - reputation.score).abs() > 0.001 {
-                            decayed_count += 1;
-                            // Save updated reputation
-                            match database.connection() {
-                                Ok(c) => {
-                                    if let Err(e) =
-                                        crate::database::queries::insert_reputation(&c, &reputation)
-                                    {
-                                        tracing::warn!(
-                                            "Failed to update reputation {}: {}",
-                                            reputation.id,
-                                            e
-                                        );
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "Could not open DB to update reputation {}: {}",
-                                        reputation.id,
-                                        e
-                                    );
-                                }
+                    let store =
+                        crate::experience::reputation::store::ReputationStore::new(database);
+                    match store.decay_all() {
+                        Ok(changed) => {
+                            if changed > 0 {
+                                tracing::debug!("Applied decay to {} reputations", changed);
                             }
                         }
-                    }
-
-                    if decayed_count > 0 {
-                        tracing::debug!("Applied decay to {} reputations", decayed_count);
+                        Err(e) => {
+                            tracing::warn!("Reputation decay sweep failed: {}", e);
+                        }
                     }
 
                     Ok(())
@@ -446,9 +476,56 @@ pub async fn register_task_handlers(systems: SchedulerTaskSystems) {
                         tracing::warn!("Confidence system lock poisoned");
                     }
 
+                    // Contradiction sweep (Architecture §8.5): detect conflicts
+                    // between permanent memories; losing items are penalized in
+                    // the confidence system via confidence-weighted voting.
+                    let resolved = crate::workers::KnowledgeGraphWorker::sweep_contradictions(
+                        &memory_retrieval, &confidence,
+                    )
+                    .await;
+                    if resolved > 0 {
+                        tracing::info!(
+                            "Contradiction sweep resolved {} items via confidence voting",
+                            resolved
+                        );
+                    }
+
                     // Checkpoint caches to database for persistence
                     if let Err(e) = memory_retrieval.checkpoint_to_database(&database).await {
                         tracing::error!("Failed to checkpoint memories to database: {}", e);
+                    }
+
+                    // Prune low-value and aged rows from the persisted memory
+                    // store (Architecture §17.5 memory lifecycle). Targets the
+                    // same `memories` table the checkpoint just wrote.
+                    match database.connection() {
+                        Ok(conn) => {
+                            let now_ts = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|elapsed| elapsed.as_secs() as i64)
+                                .unwrap_or_default();
+                            match crate::memory::prune::prune(
+                                &conn,
+                                PRUNE_IMPORTANCE_THRESHOLD,
+                                PRUNE_MAX_AGE_SECS,
+                                now_ts,
+                            ) {
+                                Ok(deleted) => {
+                                    if deleted > 0 {
+                                        tracing::info!(
+                                            "Memory prune removed {} low-value or aged memories",
+                                            deleted
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!("Memory prune failed: {}", e);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!("Memory prune skipped, no database connection: {}", e);
+                        }
                     }
 
                     Ok(())

@@ -75,7 +75,10 @@ impl KnowledgeItem {
     ) -> Self {
         let now = Utc::now();
         Self {
-            id: Uuid::parse_str(&id).unwrap_or_else(|_| Uuid::new_v4()),
+            id: Uuid::parse_str(&id).unwrap_or_else(|e| {
+                tracing::debug!("failed to parse knowledge item ID; generating a new one: {e}");
+                Uuid::new_v4()
+            }),
             statement,
             knowledge_type,
             confidence: KnowledgeConfidence::new(confidence),

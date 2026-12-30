@@ -359,13 +359,17 @@ impl SkillExecutor {
                 confidence: 0.5,
                 lessons_learned: Vec::new(),
                 objective: title.clone(),
-                initial_assumptions: Vec::new(),
+                // §15 / T10.2: caller-supplied "assumptions" parameter plus the
+                // pre-action knowledge context threaded in from the caller.
+                initial_assumptions: learning_initial_assumptions(context),
                 plan: title.clone(),
                 actions: Vec::new(),
                 tools_used: Vec::new(),
                 results: Vec::new(),
                 failures: Vec::new(),
-                corrections: Vec::new(),
+                // §15 / T10.8: caller-supplied "corrections" parameter (the
+                // human-correction channel for learning skills).
+                corrections: learning_corrections(context),
                 successful_strategies: Vec::new(),
                 unsuccessful_strategies: Vec::new(),
                 discovered_constraints: Vec::new(),
@@ -673,4 +677,37 @@ impl SkillExecutor {
     pub fn record_skill_mastery_sync(&self, skill_id: &str, mastery: f32) {
         self.registry.update_mastery_sync(skill_id, mastery as f64);
     }
+}
+
+/// Read a caller-supplied string-or-array parameter into a list. This is the
+/// producer channel through which callers thread §15 contract data (initial
+/// assumptions T10.2, corrections T10.8) into learning-skill experiences.
+fn parameter_string_list(context: &ExecutionContext, key: &str) -> Vec<String> {
+    match context.parameters.get(key) {
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect(),
+        Some(value) => value
+            .as_str()
+            .map(|text| vec![text.to_string()])
+            .unwrap_or_default(),
+        None => Vec::new(),
+    }
+}
+
+/// Initial assumptions (§15 / T10.2) for a learning-skill experience: the
+/// caller-supplied "assumptions" parameter (string or JSON array) followed by
+/// the pre-action knowledge context the caller provided with the task.
+fn learning_initial_assumptions(context: &ExecutionContext) -> Vec<String> {
+    let mut assumptions = parameter_string_list(context, "assumptions");
+    assumptions.extend(context.knowledge_context.iter().cloned());
+    assumptions
+}
+
+/// Corrections (§15 / T10.8) for a learning-skill experience: the
+/// caller-supplied "corrections" parameter — the human-correction channel for
+/// learning skills.
+fn learning_corrections(context: &ExecutionContext) -> Vec<String> {
+    parameter_string_list(context, "corrections")
 }

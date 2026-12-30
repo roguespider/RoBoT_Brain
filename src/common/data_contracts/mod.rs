@@ -3,6 +3,7 @@
 pub use version::CONTRACT_VERSION;
 
 pub mod action_request;
+pub mod adapters;
 pub mod confidence;
 pub mod context_packet;
 pub mod contract_validator;

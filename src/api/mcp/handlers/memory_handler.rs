@@ -34,6 +34,13 @@ impl MemoryToolsHandler {
         &self,
         input: memory::StoreMemoryInput,
     ) -> Result<crate::api::bridge::tools::ToolOutput, anyhow::Error> {
+        // Memory protection gate (Architecture §25.8): the acting caller must
+        // hold the WriteMemory capability and sufficient actor trust.
+        if let Err(reason) = crate::security::full::enforce_memory_protection(
+            &crate::security::identity::current_actor(),
+        ) {
+            return Ok(crate::api::bridge::tools::ToolOutput::error(reason));
+        }
         memory::execute_store_memory(
             input,
             &self.context.database,
@@ -134,6 +141,13 @@ impl MemoryToolsHandler {
         &self,
         input: memory::ArchiveMemoryInput,
     ) -> Result<crate::api::bridge::tools::ToolOutput, anyhow::Error> {
+        // Memory protection gate (Architecture §25.8): archiving removes a
+        // memory from active retrieval, so it is a protected write.
+        if let Err(reason) = crate::security::full::enforce_memory_protection(
+            &crate::security::identity::current_actor(),
+        ) {
+            return Ok(crate::api::bridge::tools::ToolOutput::error(reason));
+        }
         let memory_id: Uuid = input
             .memory_id
             .parse()
@@ -147,6 +161,13 @@ impl MemoryToolsHandler {
         &self,
         input: memory::DeleteMemoryInput,
     ) -> Result<crate::api::bridge::tools::ToolOutput, anyhow::Error> {
+        // Memory protection gate (Architecture §25.8): deletion is the most
+        // destructive memory write and requires the same protection.
+        if let Err(reason) = crate::security::full::enforce_memory_protection(
+            &crate::security::identity::current_actor(),
+        ) {
+            return Ok(crate::api::bridge::tools::ToolOutput::error(reason));
+        }
         let memory_id: Uuid = input
             .memory_id
             .parse()

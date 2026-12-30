@@ -7,6 +7,7 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use crate::planning::engine::types::{Plan, PlanStatus, PlanStep, StepStatus};
+use crate::planning::reasoning::ReasoningStage;
 use crate::prompt::{AssemblyParams, PromptBuilder};
 
 impl Planner {
@@ -21,11 +22,33 @@ impl Planner {
     /// - Potential risks"
     pub async fn create_plan(&self, goal: impl Into<String>) -> Result<Plan> {
         let goal_str = goal.into();
-        let plan = Self::draft_plan(&goal_str);
+        let mut plan = Self::draft_plan(&goal_str);
         crate::planning::Goal::new(&plan.id, &goal_str).validate()?;
 
-        let mut plans = self.active_plans.write().await;
-        plans.insert(plan.id.clone(), plan.clone());
+        // Planner reasoning step: the autonomous reasoning engine evaluates
+        // the goal (spec Reasoning Flow); the evaluation confidence is folded
+        // into the plan confidence so reasoning has a real effect on plans.
+        let evaluation_confidence = {
+            let mut reasoning = match self.reasoning.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            reasoning.record_stage(&plan.id, ReasoningStage::Observation);
+            let evaluation = reasoning.evaluate_goal(&plan.id, &goal_str);
+            tracing::debug!(
+                autonomous = reasoning.operates_autonomously(),
+                history_len = reasoning.history().len(),
+                "Reasoning engine evaluated plan goal"
+            );
+            evaluation.confidence
+        };
+        plan.confidence = ((plan.confidence + evaluation_confidence) / 2.0).clamp(0.0, 1.0);
+
+        {
+            let mut plans = self.active_plans.write().await;
+            plans.insert(plan.id.clone(), plan.clone());
+        }
+        self.refresh_planning_state().await;
 
         self.metrics.increment("planner.plans.created").await;
 
@@ -93,8 +116,11 @@ impl Planner {
 
         plan.confidence = self.calculate_plan_confidence(&plan).await;
 
-        let mut plans = self.active_plans.write().await;
-        plans.insert(plan.id.clone(), plan.clone());
+        {
+            let mut plans = self.active_plans.write().await;
+            plans.insert(plan.id.clone(), plan.clone());
+        }
+        self.refresh_planning_state().await;
 
         tracing::info!(
             "Created informed plan {} with confidence {} ({} knowledge, {} experiences)",
@@ -243,11 +269,25 @@ impl Planner {
 
     /// Start executing a plan
     pub async fn start_plan(&self, plan_id: &str) -> Result<()> {
-        let mut plans = self.active_plans.write().await;
-        if let Some(plan) = plans.get_mut(plan_id) {
-            plan.status = PlanStatus::InProgress;
-            self.metrics.increment("planner.plans.started").await;
+        {
+            let mut plans = self.active_plans.write().await;
+            if let Some(plan) = plans.get_mut(plan_id) {
+                plan.status = PlanStatus::InProgress;
+                self.metrics.increment("planner.plans.started").await;
+            }
         }
+        // Planner reasoning step: the goal enters the Planning stage.
+        {
+            let mut reasoning = match self.reasoning.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            reasoning.record_stage(plan_id, ReasoningStage::Planning);
+        }
+        // Save a durable plan checkpoint on the live execution path
+        // (spec PlanningState.checkpoints; Architecture Chapter 12.24).
+        self.save_plan_checkpoint(plan_id).await;
+        self.refresh_planning_state().await;
         Ok(())
     }
 
@@ -258,37 +298,61 @@ impl Planner {
         step_id: &str,
         result: Option<String>,
     ) -> Result<()> {
-        let mut plans = self.active_plans.write().await;
-        if let Some(plan) = plans.get_mut(plan_id) {
-            if let Some(step) = plan.steps.iter_mut().find(|s| s.id == step_id) {
-                step.status = StepStatus::Completed;
-                step.result = result;
-            }
+        let mut plan_completed = false;
+        {
+            let mut plans = self.active_plans.write().await;
+            if let Some(plan) = plans.get_mut(plan_id) {
+                if let Some(step) = plan.steps.iter_mut().find(|s| s.id == step_id) {
+                    step.status = StepStatus::Completed;
+                    step.result = result;
+                }
 
-            let all_complete = plan
-                .steps
-                .iter()
-                .all(|s| s.status == StepStatus::Completed || s.status == StepStatus::Skipped);
-            if all_complete && !plan.steps.is_empty() {
-                plan.status = PlanStatus::Completed;
-                plan.completed_at = Some(chrono::Utc::now());
-                self.metrics.increment("planner.plans.completed").await;
+                let all_complete = plan
+                    .steps
+                    .iter()
+                    .all(|s| s.status == StepStatus::Completed || s.status == StepStatus::Skipped);
+                if all_complete && !plan.steps.is_empty() {
+                    plan.status = PlanStatus::Completed;
+                    plan.completed_at = Some(chrono::Utc::now());
+                    self.metrics.increment("planner.plans.completed").await;
+                    plan_completed = true;
+                }
             }
         }
+        // Planner reasoning step: a completed plan enters Verification.
+        if plan_completed {
+            let mut reasoning = match self.reasoning.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            reasoning.record_stage(plan_id, ReasoningStage::Verification);
+        }
+        self.refresh_planning_state().await;
         Ok(())
     }
 
     /// Fail a step
     pub async fn fail_step(&self, plan_id: &str, step_id: &str, error: String) -> Result<()> {
-        let mut plans = self.active_plans.write().await;
-        if let Some(plan) = plans.get_mut(plan_id) {
-            if let Some(step) = plan.steps.iter_mut().find(|s| s.id == step_id) {
-                step.status = StepStatus::Failed;
-                step.result = Some(format!("Failed: {}", error));
+        {
+            let mut plans = self.active_plans.write().await;
+            if let Some(plan) = plans.get_mut(plan_id) {
+                if let Some(step) = plan.steps.iter_mut().find(|s| s.id == step_id) {
+                    step.status = StepStatus::Failed;
+                    step.result = Some(format!("Failed: {}", error));
+                }
+                plan.status = PlanStatus::Failed;
+                self.metrics.increment("planner.plans.failed").await;
             }
-            plan.status = PlanStatus::Failed;
-            self.metrics.increment("planner.plans.failed").await;
         }
+        // Planner reasoning step: a failed step triggers Reflection.
+        {
+            let mut reasoning = match self.reasoning.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            reasoning.record_stage(plan_id, ReasoningStage::Reflection);
+        }
+        self.refresh_planning_state().await;
         Ok(())
     }
 
@@ -316,10 +380,13 @@ impl Planner {
 
     /// Cancel a plan
     pub async fn cancel_plan(&self, plan_id: &str) -> Result<()> {
-        let mut plans = self.active_plans.write().await;
-        if let Some(plan) = plans.get_mut(plan_id) {
-            plan.status = PlanStatus::Cancelled;
+        {
+            let mut plans = self.active_plans.write().await;
+            if let Some(plan) = plans.get_mut(plan_id) {
+                plan.status = PlanStatus::Cancelled;
+            }
         }
+        self.refresh_planning_state().await;
         Ok(())
     }
 

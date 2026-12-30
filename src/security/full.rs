@@ -464,3 +464,51 @@ pub fn explain_security_decision(actor: &str, action: &str, result: bool, reason
         actor, action, result, reason
     )
 }
+
+/// Enforce the memory protection rules (§25.8) for an actor performing a
+/// memory write: the actor must hold the capability required by every rule
+/// and its trust score must meet the rule minimum. Denials are audit-logged
+/// (§25.14) and returned as a structured error string.
+///
+/// Live caller: the MCP memory handler write operations (store, delete,
+/// archive) in `src/api/mcp/handlers/memory_handler.rs`.
+pub fn enforce_memory_protection(actor: &str) -> Result<(), String> {
+    if actor.is_empty() {
+        return Err(
+            "memory write denied: caller has no identity (MCP initialize required)".to_string(),
+        );
+    }
+    let capabilities: Vec<Capability> = crate::security::global_capabilities()
+        .get_all(actor)
+        .into_iter()
+        .cloned()
+        .collect();
+    let trust = crate::security::trust::actor_trust(actor);
+    let rules = [MemoryProtectionRule::new(
+        "permanent",
+        Capability::WriteMemory,
+        MIN_TRUST_SCORE,
+    )];
+    let allowed = rules
+        .iter()
+        .all(|rule| rule.allows_access(&capabilities, trust));
+    if allowed {
+        tracing::debug!(actor, trust, "Memory protection check passed");
+        Ok(())
+    } else {
+        let reason = format!(
+            "memory write denied: actor '{}' lacks the WriteMemory capability or trust {:.2} is below {:.2}",
+            actor, trust, MIN_TRUST_SCORE
+        );
+        if let Err(e) = crate::security::log_audit(crate::security::AuditRecord {
+            actor: actor.to_string(),
+            action: "memory_write_denied".to_string(),
+            target: "memory:permanent".to_string(),
+            confidence_change: 0.0,
+            reason: reason.clone(),
+        }) {
+            tracing::warn!(error = %e, "Failed to audit memory protection denial");
+        }
+        Err(reason)
+    }
+}

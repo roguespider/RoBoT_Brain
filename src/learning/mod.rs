@@ -24,7 +24,6 @@ pub mod working_memory;
 
 use crate::common::data_contracts::experience_record::ExperienceRecord;
 use crate::learning::extraction::ExtractedKnowledge;
-use crate::learning::improvement::SkillImprovement;
 use crate::learning::patterns::Pattern;
 
 /// Discover learning patterns from experiences by grouping by context signature.
@@ -42,20 +41,4 @@ pub fn pattern_discovery(experiences: &[ExperienceRecord]) -> Vec<Pattern> {
 /// into an `ExtractedKnowledge` record with a human-readable rule string.
 pub fn extract_knowledge(patterns: &[Pattern]) -> Vec<ExtractedKnowledge> {
     crate::learning::extraction::extract_knowledge(patterns)
-}
-
-/// Compute a skill improvement given a skill ID and delta.
-///
-/// Per Architecture §10.5 — Skill improvement. Returns a `SkillImprovement`
-/// record representing the metric change.
-pub fn skill_improvement(skill_id: &str, delta: f32) -> SkillImprovement {
-    let old_value = 0.5;
-    let new_value = old_value + delta;
-    SkillImprovement {
-        skill_id: skill_id.to_string(),
-        metric: "overall".to_string(),
-        old_value,
-        new_value,
-        delta,
-    }
 }

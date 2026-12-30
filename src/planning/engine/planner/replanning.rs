@@ -12,6 +12,7 @@ use crate::planning::engine::replanning::{
 use crate::planning::engine::types::{
     Plan, PlanFailureAnalysis, PlanStatus, ReplanReason, StepStatus,
 };
+use crate::planning::reasoning::ReasoningStage;
 
 impl Planner {
     /// Replan an existing plan when circumstances change
@@ -41,6 +42,25 @@ impl Planner {
         drop(plans);
         self.metrics.increment("planner.replans").await;
 
+        // Planner reasoning step: the autonomous reasoning engine evaluates
+        // the replan trigger and produces adaptive plan changes; the
+        // evaluation confidence is folded into the new plan confidence.
+        let (adaptive_change_count, evaluation_confidence) = {
+            let mut reasoning = match self.reasoning.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            reasoning.record_stage(plan_id, ReasoningStage::Hypothesis);
+            let evaluation = reasoning.evaluate_goal(plan_id, &reason_detail);
+            let adaptive_changes = reasoning.adapt_plan(plan_id, &evaluation);
+            tracing::info!(
+                adaptive_changes = ?adaptive_changes,
+                history_len = reasoning.history().len(),
+                "Adaptive reasoning applied during replanning"
+            );
+            (adaptive_changes.len(), evaluation.confidence)
+        };
+
         let failed_step_count = existing_plan
             .steps
             .iter()
@@ -60,15 +80,20 @@ impl Planner {
 
         let mut new_plan = create_replan(&existing_plan, Uuid::new_v4().to_string());
         carry_forward_completed_steps(&existing_plan, &mut new_plan);
+        new_plan.confidence = ((new_plan.confidence + evaluation_confidence) / 2.0).clamp(0.0, 1.0);
 
-        let mut plans = self.active_plans.write().await;
-        if let Some(old_plan) = plans.get_mut(plan_id) {
-            old_plan.status = PlanStatus::Cancelled;
+        {
+            let mut plans = self.active_plans.write().await;
+            if let Some(old_plan) = plans.get_mut(plan_id) {
+                old_plan.status = PlanStatus::Cancelled;
+            }
+
+            plans.insert(new_plan.id.clone(), new_plan.clone());
         }
-
-        plans.insert(new_plan.id.clone(), new_plan.clone());
+        self.refresh_planning_state().await;
 
         tracing::info!(
+            adaptive_changes = adaptive_change_count,
             "Created new plan {} from {} with {} completed steps",
             new_plan.id,
             plan_id,

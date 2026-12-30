@@ -121,21 +121,21 @@ impl MemoryCard {
         //   line 2: {description}
         //   line 3: "(outcome: ..., type: ..., committed: ..., archived: ..., evidence_count: ...)"
         // A free-form outcome is stored verbatim, so the caller's own words
-        // survive the round-trip.
+        // survive the round-trip. The layout bytes come from the shared
+        // experience::layout module (exact inverse of parse_experience_layout).
         let outcome_label = experience
             .outcome
             .message
             .clone()
             .unwrap_or_else(|| format!("{:?}", experience.outcome.kind));
-        let content = format!(
-            "Experience: {}\n{}\n(outcome: {}, type: {}, committed: {}, archived: {}, evidence_count: {})",
-            experience.title,
-            experience.description,
-            outcome_label,
-            experience.experience_type,
+        let content = crate::experience::layout::experience_layout_content(
+            &experience.title,
+            &experience.description,
+            &outcome_label,
+            &experience.experience_type.to_string(),
             experience.committed,
             experience.archived,
-            experience.evidence_count
+            experience.evidence_count,
         );
 
         Self {
@@ -229,6 +229,14 @@ impl MemoryCard {
             confidence: self.confidence,
             lessons_learned: Vec::new(),
             objective: Default::default(),
+            // §15 / T10.2 + T10.8 provenance: the persisted memory layout
+            // (experience::layout) stores title/description/outcome/type/
+            // committed/archived/evidence_count only — initial assumptions and
+            // corrections are producer-populated in memory and are not part of
+            // the persisted bytes, so they are re-defaulted here on read.
+            // Writer-side producers populate them before persistence
+            // (loop record_experience, execution_result_to_experience, the
+            // learning skill's caller-supplied channel).
             initial_assumptions: Vec::new(),
             plan: Default::default(),
             actions: Vec::new(),

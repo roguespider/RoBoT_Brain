@@ -1,7 +1,6 @@
-//! Storage Architecture — Storage layers, storage policies, storage audit,
-//! storage versioning (Architecture Chapter 21).
+//! Storage Architecture — persistent storage subsystems per Architecture Chapter 21.
 //!
-//! Per Architecture §21.1-21.4:
+//! High-level types per Architecture §21.1-21.4:
 //! - Storage layers: working (hot), session (warm), experience (warm),
 //!   semantic (cold), skill (cold), knowledge graph (cold), archive (frozen)
 //! - Storage policies: retention, promotion, demotion, cleanup
@@ -220,4 +219,3 @@ pub fn initialize_storage_layers() -> StorageArchitecture {
     architecture.set_policy("frozen", StoragePolicy::new(StorageLayer::Frozen, 0, 0.0));
     architecture
 }
-

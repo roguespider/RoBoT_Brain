@@ -34,6 +34,9 @@ use crate::experience::types::Experience;
 /// This is the single entry point used by the ExperienceCoordinator.
 pub struct HypothesisEngine {
     evaluator: HypothesisEvaluator,
+    /// Lifecycle state transitions (core/lifecycle.rs): owns hypothesis
+    /// status progression; the evaluator owns confidence.
+    lifecycle: core::lifecycle::HypothesisLifecycle,
     simulator: support::simulation::HypothesisSimulator,
     graph: Arc<Mutex<HypothesisGraph>>,
 }
@@ -43,6 +46,7 @@ impl HypothesisEngine {
     pub fn new() -> Self {
         Self {
             evaluator: HypothesisEvaluator::new(),
+            lifecycle: core::lifecycle::HypothesisLifecycle::new(),
             simulator: support::simulation::HypothesisSimulator::new(),
             graph: Arc::new(Mutex::new(HypothesisGraph::new())),
         }
@@ -52,6 +56,7 @@ impl HypothesisEngine {
     pub fn with_graph(graph: Arc<Mutex<HypothesisGraph>>) -> Self {
         Self {
             evaluator: HypothesisEvaluator::new(),
+            lifecycle: core::lifecycle::HypothesisLifecycle::new(),
             simulator: support::simulation::HypothesisSimulator::new(),
             graph,
         }
@@ -123,6 +128,21 @@ impl HypothesisEngine {
                     result.previous_confidence,
                     result.new_confidence,
                     result.relationship
+                );
+            }
+
+            // Lifecycle state transition: core/lifecycle.rs owns status
+            // progression (Draft -> Active -> Supported/Rejected, with
+            // recovery from Rejected); applied after the evaluator so the
+            // hypothesis advances by the lifecycle rules on top of the
+            // evaluator's confidence update.
+            let transition = self.lifecycle.update(&mut hypothesis);
+            if transition.changed {
+                tracing::debug!(
+                    hypothesis_id = %hypothesis.id.0,
+                    previous = ?transition.previous,
+                    current = ?transition.current,
+                    "Hypothesis lifecycle transition applied"
                 );
             }
 
@@ -255,9 +275,10 @@ impl HypothesisEngine {
 
         // Extract context insights from user query
         if let Some(ref user_query) = experience.context.user_query
-            && !user_query.is_empty() {
-                insights.push(user_query.clone());
-            }
+            && !user_query.is_empty()
+        {
+            insights.push(user_query.clone());
+        }
 
         // Extract context insights from workflow
         if let Some(ref workflow) = experience.context.workflow {
@@ -428,9 +449,10 @@ impl HypothesisEngine {
         }
         // Probe the path finder and the builder + node-count introspection.
         if let (Some(a), Some(b)) = (graph.nodes.first(), graph.nodes.get(1))
-            && let Some(path) = graph.find_path(&a.hypothesis_id, &b.hypothesis_id) {
-                tracing::debug!("Path probe between first two nodes: {} hops", path.len());
-            }
+            && let Some(path) = graph.find_path(&a.hypothesis_id, &b.hypothesis_id)
+        {
+            tracing::debug!("Path probe between first two nodes: {} hops", path.len());
+        }
         let mut probe = GraphBuilder::new()
             .add_node(HypothesisId("probe".to_string()))
             .add_support(HypothesisId("a".to_string()), HypothesisId("b".to_string()))

@@ -16,7 +16,10 @@ pub fn tool_output_to_content(output: ToolOutput) -> ContentBlock {
             obj.insert("success".to_string(), serde_json::json!(true));
         }
         // Use compact format for line-based protocol
-        serde_json::to_string(&merged).unwrap_or_else(|_| r#"{"success": true}"#.to_string())
+        serde_json::to_string(&merged).unwrap_or_else(|e| {
+            tracing::warn!("failed to serialize tool output data: {e}");
+            r#"{"success": true}"#.to_string()
+        })
     } else {
         let error_msg = output
             .error
@@ -29,7 +32,8 @@ pub fn tool_output_to_content(output: ToolOutput) -> ContentBlock {
             "success": false,
             "error": error_msg
         }))
-        .unwrap_or_else(|_| {
+        .unwrap_or_else(|e| {
+            tracing::warn!("failed to serialize tool error payload: {e}");
             r#"{"success": false, "error": "Failed to serialize error"}"#.to_string()
         })
     };
@@ -48,6 +52,9 @@ pub fn enforcement_error_to_content(error: WorkflowEnforcementError) -> ContentB
         },
         "hint": "Call get_workflow first, then search_memory before using other tools."
     }))
-    .unwrap_or_else(|_| r#"{"success": false, "error": "Enforcement error"}"#.to_string());
+    .unwrap_or_else(|e| {
+        tracing::warn!("failed to serialize enforcement error payload: {e}");
+        r#"{"success": false, "error": "Enforcement error"}"#.to_string()
+    });
     ContentBlock::Text(TextContent::new(text))
 }

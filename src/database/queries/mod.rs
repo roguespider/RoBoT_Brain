@@ -20,6 +20,7 @@ pub mod relationships;
 pub mod scheduled_tasks;
 pub mod skill;
 pub mod tool;
+pub mod validation;
 pub mod workflow;
 
 pub use embeddings::{
@@ -27,7 +28,7 @@ pub use embeddings::{
     list_embeddings,
 };
 pub use execution::insert_execution;
-pub use experiences::{insert_reputation, list_experiences, list_reputations};
+pub use experiences::{count_experiences, insert_reputation, list_experiences, list_reputations};
 pub use memory::{
     delete_memory_by_id, get_memory, insert_memory, list_memories, list_memories_by_layer,
     search_memory,

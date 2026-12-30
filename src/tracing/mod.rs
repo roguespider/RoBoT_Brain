@@ -1,11 +1,61 @@
 //! Observability — Cognitive monitoring and tracing (Architecture Chapter 27).
 //!
-//! Provides trace storage, event emission, and diagnostic visibility
+//! Provides trace storage, event emission, architecture trace tracking,
+//! execution spans, performance profiling, and diagnostic visibility
 //! without exposing internal subsystem state.
+//!
+//! # Modules
+//! - `engine` — Observability engine coordinating tracing subsystems.
+//! - `events` — Cognitive event types, severity levels, and event tracer.
+//! - `architecture_trace` — Architecture decision and execution trace tracking.
+//! - `spans` — OpenTelemetry-style execution spans with timing and context.
+//! - `profiler` — Performance metric collection and statistical analysis.
+//! - `visualization` — Trace view generation (timeline, graph, dashboard).
+
+pub mod architecture_trace;
 pub mod engine;
 pub mod events;
+pub mod profiler;
+pub mod spans;
+pub mod visualization;
 
+pub use architecture_trace::{
+    ArchitecturePhase, ArchitectureTrace, ArchitectureTraceError, ArchitectureTraceRegistry,
+    TracePoint,
+};
 pub use events::{CognitiveEvent, CognitiveEventType, EventSeverity, EventTracer};
+pub use profiler::{
+    MetricCategory, MetricRecord, ProfileSnapshot, Profiler, ProfilerError, Statistics,
+};
+pub use spans::{
+    Span, SpanBuilder, SpanCollection, SpanContext, SpanError, SpanEvent, SpanId, SpanKind,
+    SpanStatus, TimingInfo, TraceId,
+};
+pub use visualization::{
+    EventListView, GraphView, PerformanceDashboardView, TimelineView, TraceView, TraceVisualizer,
+    VisualizationError,
+};
+
+/// Open a connection to the application database for observability storage.
+///
+/// Shared by the cognitive-event writer, the decision-record writer, and the
+/// trace-replay reader so database access is implemented once (no duplicate
+/// connection handling per Architecture §27.10).
+fn observability_connection() -> Result<rusqlite::Connection, ObservabilityError> {
+    match crate::database::sqlite::SqliteDatabase::initialize() {
+        Ok(db) => match db.connection() {
+            Ok(conn) => Ok(conn),
+            Err(e) => {
+                tracing::warn!(db_error = %e, "No DB connection for observability storage");
+                Err(ObservabilityError::RecordingFailed)
+            }
+        },
+        Err(e) => {
+            tracing::warn!(db_error = %e, "DB unavailable for observability storage");
+            Err(ObservabilityError::RecordingFailed)
+        }
+    }
+}
 
 /// Record a cognitive event to the persistent event store.
 /// Per Architecture §27.10 (Trace Storage): events SHALL be persisted
@@ -30,20 +80,7 @@ pub fn record_cognitive_event(
         "Persisting cognitive event"
     );
     // Persist to the cognitive_events table.
-    let db = match crate::database::sqlite::SqliteDatabase::initialize() {
-        Ok(db) => db,
-        Err(e) => {
-            tracing::warn!(db_error = %e, "DB unavailable for event recording");
-            return Err(crate::tracing::ObservabilityError::RecordingFailed);
-        }
-    };
-    let conn = match db.connection() {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(db_error = %e, "No DB connection for event recording");
-            return Err(crate::tracing::ObservabilityError::RecordingFailed);
-        }
-    };
+    let conn = observability_connection()?;
     let event_id = uuid::Uuid::new_v4().to_string();
     let timestamp = chrono::Utc::now().timestamp();
     let event_type_name = event_type.name();
@@ -90,17 +127,10 @@ pub fn replay_events(correlation_id: &str) -> Vec<TraceEvent> {
         return Vec::new();
     }
     ::tracing::debug!(correlation_id, "Replaying events from DB");
-    let db = match crate::database::sqlite::SqliteDatabase::initialize() {
-        Ok(db) => db,
-        Err(e) => {
-            tracing::warn!(db_error = %e, "DB unavailable for trace replay");
-            return Vec::new();
-        }
-    };
-    let conn = match db.connection() {
+    let conn = match observability_connection() {
         Ok(c) => c,
         Err(e) => {
-            tracing::warn!(db_error = %e, "No DB connection for trace replay");
+            tracing::warn!(db_error = %e, "Trace replay unavailable");
             return Vec::new();
         }
     };
@@ -143,6 +173,53 @@ pub fn replay_events(correlation_id: &str) -> Vec<TraceEvent> {
         );
     }
     rows
+}
+
+/// Record a decision explanation to the decision_records table.
+/// Per Architecture §27.10 (Trace Storage) and Chapter 28 (Decision
+/// Explanation Layer): every significant decision records what was decided,
+/// the reasoning behind it, and the confidence at decision time.
+pub fn record_decision(
+    correlation_id: &str,
+    decision_type: &str,
+    reasoning: &str,
+    confidence: f64,
+    payload: serde_json::Value,
+) -> Result<(), crate::tracing::ObservabilityError> {
+    let payload_str = match serde_json::to_string(&payload) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(payload_error = %e, "Failed to serialize decision payload");
+            return Err(crate::tracing::ObservabilityError::RecordingFailed);
+        }
+    };
+    let conn = match observability_connection() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(db_error = %e, "No DB connection for decision recording");
+            return Err(crate::tracing::ObservabilityError::RecordingFailed);
+        }
+    };
+    let decision_id = uuid::Uuid::new_v4().to_string();
+    let timestamp = chrono::Utc::now().timestamp();
+    if let Err(e) = conn.execute(
+        "INSERT INTO decision_records (id, correlation_id, decision_type, reasoning, confidence, timestamp, payload) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![
+            decision_id,
+            correlation_id,
+            decision_type,
+            reasoning,
+            confidence,
+            timestamp,
+            payload_str,
+        ],
+    ) {
+        tracing::warn!(db_error = %e, "Failed to persist decision record");
+        return Err(crate::tracing::ObservabilityError::RecordingFailed);
+    }
+    tracing::debug!(decision_id, correlation_id, "Decision record persisted");
+    Ok(())
 }
 
 /// A cognitive trace event.

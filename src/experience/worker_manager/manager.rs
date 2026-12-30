@@ -252,7 +252,10 @@ impl WorkerManager {
 
         let job = ObserverJob::with_id(
             event,
-            Uuid::parse_str(&job_id).unwrap_or_else(|_| Uuid::new_v4()),
+            Uuid::parse_str(&job_id).unwrap_or_else(|e| {
+                tracing::debug!("failed to parse job ID UUID; generating a new one: {e}");
+                Uuid::new_v4()
+            }),
         );
 
         handle
@@ -311,7 +314,12 @@ impl WorkerManager {
 
             let job = ObserverJob::with_id(
                 event.clone(),
-                Uuid::parse_str(&job_id).unwrap_or_else(|_| Uuid::new_v4()),
+                Uuid::parse_str(&job_id).unwrap_or_else(|e| {
+                    tracing::debug!(
+                        "failed to parse broadcast job ID UUID; generating a new one: {e}"
+                    );
+                    Uuid::new_v4()
+                }),
             );
             if handle.sender.try_send(job).is_ok() {
                 enqueued_count += 1;
@@ -424,9 +432,13 @@ impl WorkerManager {
                 // callbacks can look it up later (P0-003).
                 self.job_registry.register(&job.id, &job.experience_id);
 
-                let synthetic = ExperienceEvent::recorded(
-                    Uuid::parse_str(&job.id).unwrap_or_else(|_| Uuid::new_v4()),
-                );
+                let synthetic =
+                    ExperienceEvent::recorded(Uuid::parse_str(&job.id).unwrap_or_else(|e| {
+                        tracing::debug!(
+                            "failed to parse restored job ID UUID; generating a new one: {e}"
+                        );
+                        Uuid::new_v4()
+                    }));
                 let observer_job = ObserverJob::new(synthetic);
                 if handle.sender.send(observer_job).await.is_err() {
                     tracing::warn!(

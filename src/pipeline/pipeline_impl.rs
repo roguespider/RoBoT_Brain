@@ -1,13 +1,17 @@
 //! Cognitive Pipeline — Real implementation with database interactions.
 //!
-//! Per Architecture Chapter 3.3: connects all cognitive stages
-//! (observe → memory → experience → knowledge → planning → execution →
-//! reflection → learning) with real database-backed storage.
+//! Per Architecture Chapter 3.4 Request Lifecycle: connects the canonical
+//! [`LifecycleStep`] stages (Observation → ContextConstruction →
+//! MemoryRetrieval → ExperienceRetrieval → Planning → Reasoning →
+//! SkillSelection → Execution → Reflection → Learning) with real
+//! database-backed storage. The former parallel string-based stage model
+//! was consolidated onto the canonical enum.
 
 use crate::common::data_contracts::learning_update::LearningUpdate;
 use crate::common::data_contracts::reflection::Reflection;
 use crate::database::sqlite::SqliteDatabase;
 use crate::execution::ExecutionStep;
+use crate::execution::pipeline::LifecycleStep;
 use crate::experience::record_research;
 use crate::memory::types::{MemoryItem, MemoryLayer, MemoryType};
 use crate::planning::Goal;
@@ -39,10 +43,10 @@ impl std::error::Error for PipelineError {}
 pub struct PipelineTrace {
     /// Unique correlation identifier for this pipeline run.
     pub correlation_id: String,
-    /// Names of stages completed in order.
-    pub stages_completed: Vec<String>,
+    /// Canonical lifecycle stages completed, in order.
+    pub stages_completed: Vec<LifecycleStep>,
     /// Result message for each completed stage.
-    pub stage_results: Vec<(String, String)>,
+    pub stage_results: Vec<(LifecycleStep, String)>,
 }
 
 /// Cognitive pipeline connecting all stages with real DB interactions.
@@ -59,54 +63,56 @@ impl CognitivePipeline {
         Ok(Self { database })
     }
 
-    /// Execute the full cognitive pipeline through all 8 stages.
+    /// Execute the full cognitive pipeline through all lifecycle stages.
     ///
     /// Each stage wires through a real subsystem and persists results to
-    /// the database. Returns a [`PipelineTrace`] describing the run.
+    /// the database, tracked with the canonical [`LifecycleStep`] enum.
+    /// Returns a [`PipelineTrace`] describing the run.
     pub fn execute_full_pipeline(&self, input: &str) -> Result<PipelineTrace, PipelineError> {
         let correlation_id = Uuid::new_v4().to_string();
-        let mut stages_completed: Vec<String> = Vec::new();
-        let mut stage_results: Vec<(String, String)> = Vec::new();
+        let mut stages_completed: Vec<LifecycleStep> = Vec::new();
+        let mut stage_results: Vec<(LifecycleStep, String)> = Vec::new();
 
         // Stage 1: Observe — record the input as an observation.
         let obs_result = self.observe(input)?;
-        stages_completed.push("observe".to_string());
-        stage_results.push(("observe".to_string(), obs_result));
+        stages_completed.push(LifecycleStep::Observation);
+        stage_results.push((LifecycleStep::Observation, obs_result));
 
         // Stage 2: Memory — store the input in memory.
         let mem_result = self.store_memory(input, &correlation_id)?;
-        stages_completed.push("memory".to_string());
-        stage_results.push(("memory".to_string(), mem_result));
+        stages_completed.push(LifecycleStep::MemoryRetrieval);
+        stage_results.push((LifecycleStep::MemoryRetrieval, mem_result));
 
         // Stage 3: Experience — record the input as a research experience.
         let exp_result = self.record_experience(input, &correlation_id)?;
-        stages_completed.push("experience".to_string());
-        stage_results.push(("experience".to_string(), exp_result));
+        stages_completed.push(LifecycleStep::ExperienceRetrieval);
+        stage_results.push((LifecycleStep::ExperienceRetrieval, exp_result));
 
-        // Stage 4: Knowledge — process input into knowledge.
+        // Stage 4: Knowledge — process input into knowledge (context
+        // construction assembles knowledge into the working context).
         let know_result = self.process_knowledge(input, &correlation_id)?;
-        stages_completed.push("knowledge".to_string());
-        stage_results.push(("knowledge".to_string(), know_result));
+        stages_completed.push(LifecycleStep::ContextConstruction);
+        stage_results.push((LifecycleStep::ContextConstruction, know_result));
 
         // Stage 5: Planning — create a plan for the input.
         let plan_result = self.create_plan(input, &correlation_id)?;
-        stages_completed.push("planning".to_string());
-        stage_results.push(("planning".to_string(), plan_result));
+        stages_completed.push(LifecycleStep::Planning);
+        stage_results.push((LifecycleStep::Planning, plan_result));
 
         // Stage 6: Execution — execute planned steps.
         let exec_result = self.execute_steps(input, &correlation_id)?;
-        stages_completed.push("execution".to_string());
-        stage_results.push(("execution".to_string(), exec_result));
+        stages_completed.push(LifecycleStep::Execution);
+        stage_results.push((LifecycleStep::Execution, exec_result));
 
         // Stage 7: Reflection — reflect on the execution.
         let reflect_result = self.reflect(input, &correlation_id)?;
-        stages_completed.push("reflection".to_string());
-        stage_results.push(("reflection".to_string(), reflect_result));
+        stages_completed.push(LifecycleStep::Reflection);
+        stage_results.push((LifecycleStep::Reflection, reflect_result));
 
         // Stage 8: Learning — apply learning from the run.
         let learn_result = self.learn(input, &correlation_id)?;
-        stages_completed.push("learning".to_string());
-        stage_results.push(("learning".to_string(), learn_result));
+        stages_completed.push(LifecycleStep::Learning);
+        stage_results.push((LifecycleStep::Learning, learn_result));
 
         // Persist the pipeline trace to the database.
         self.store_trace(&correlation_id, &stages_completed, &stage_results)?;
@@ -129,12 +135,12 @@ impl CognitivePipeline {
             .map_err(|e| PipelineError::Database(e.to_string()))?
             .as_secs();
         conn.execute(
-            "INSERT INTO diagnostics (id, severity, category, message, created_at)
+            "INSERT INTO health_reports (report_id, component, status, description, timestamp)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             rusqlite::params![
                 Uuid::new_v4().to_string(),
-                "info",
                 "pipeline",
+                "OK",
                 format!("observation: {input}"),
                 now_secs,
             ],
@@ -326,12 +332,12 @@ impl CognitivePipeline {
             .map_err(|e| PipelineError::Database(e.to_string()))?
             .as_secs();
         conn.execute(
-            "INSERT INTO diagnostics (id, severity, category, message, created_at)
+            "INSERT INTO health_reports (report_id, component, status, description, timestamp)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             rusqlite::params![
                 Uuid::new_v4().to_string(),
-                "info",
                 "pipeline",
+                "OK",
                 format!(
                     "reflection for input '{input}' correlation {correlation_id}: {:?}",
                     reflection
@@ -377,18 +383,25 @@ impl CognitivePipeline {
         Ok(format!("applied learning for correlation {correlation_id}"))
     }
 
-    /// Persist the pipeline trace to the diagnostics table.
+    /// Persist the pipeline trace to the health_reports table.
     fn store_trace(
         &self,
         correlation_id: &str,
-        stages: &[String],
-        results: &[(String, String)],
+        stages: &[LifecycleStep],
+        results: &[(LifecycleStep, String)],
     ) -> Result<(), PipelineError> {
         let conn = self
             .database
             .connection()
             .map_err(|e| PipelineError::Database(e.to_string()))?;
-        let stages_json = format!("[{}]", stages.join(","));
+        let stages_json = format!(
+            "[{}]",
+            stages
+                .iter()
+                .map(|step| step.to_string())
+                .collect::<Vec<String>>()
+                .join(",")
+        );
         let results_json = format!(
             "[{}]",
             results
@@ -402,12 +415,12 @@ impl CognitivePipeline {
             .map_err(|e| PipelineError::Database(e.to_string()))?
             .as_secs();
         conn.execute(
-            "INSERT INTO diagnostics (id, severity, category, message, created_at)
+            "INSERT INTO health_reports (report_id, component, status, description, timestamp)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             rusqlite::params![
                 Uuid::new_v4().to_string(),
-                "info",
                 "pipeline_trace",
+                "OK",
                 format!("pipeline trace for correlation {correlation_id}: stages={stages_json} results={results_json}"),
                 now_secs,
             ],

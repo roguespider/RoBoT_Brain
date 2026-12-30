@@ -6,7 +6,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::api::bridge::tools::ToolOutput;
-use crate::execution::workflows::engine::{Workflow, WorkflowEngine, WorkflowFailurePolicy, WorkflowStatus};
+use crate::execution::workflows::engine::{
+    Workflow, WorkflowEngine, WorkflowFailurePolicy, WorkflowStatus,
+};
 use crate::execution::workflows::engine::{failure_policy_description, step_status_description};
 
 /// Tool: Create a new workflow
@@ -344,7 +346,7 @@ fn workflow_to_json(w: &Workflow) -> serde_json::Value {
             "action": s.action,
             "parameters": s.parameters,
             "retry_count": s.retry_count,
-            "max_retries": s.max_retries,
+            "max_retries": s.retry_policy.max_retries,
             "timeout_seconds": s.timeout_seconds,
             "on_success": s.on_success,
             "on_failure": s.on_failure,
@@ -405,7 +407,7 @@ pub async fn execute_add_workflow_step(
                 "name": step.name,
                 "action": step.action,
                 "depends_on": step.depends_on,
-                "max_retries": step.max_retries,
+                "max_retries": step.retry_policy.max_retries,
                 "timeout_seconds": step.timeout_seconds,
             }
         })),
@@ -431,7 +433,7 @@ pub async fn execute_add_workflow_step(
                         "name": step.name,
                         "action": step.action,
                         "depends_on": step.depends_on,
-                        "max_retries": step.max_retries,
+                        "max_retries": step.retry_policy.max_retries,
                         "timeout_seconds": step.timeout_seconds,
                     }
                 }))

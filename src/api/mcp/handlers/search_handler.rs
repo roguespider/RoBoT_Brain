@@ -3,11 +3,9 @@
 // research pipeline (quick/deep/auto), web search/open/extract, error resolution,
 // and all per-source adapter tools.
 
-use crate::api::mcp::McpContext;
-use crate::api::mcp::handlers::{
-    HandlerError, HandlerInitError, HandlerInitResult, ToolHandler,
-};
 use crate::api::bridge::tools::search;
+use crate::api::mcp::McpContext;
+use crate::api::mcp::handlers::{HandlerError, HandlerInitError, HandlerInitResult, ToolHandler};
 use std::sync::Arc;
 
 /// Handler for search-related tools
@@ -149,7 +147,8 @@ impl ToolHandler for SearchToolsHandler {
                 json_to_schema(serde_json::json!({
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Research query" }
+                        "query": { "type": "string", "description": "Research query" },
+                        "chain": { "type": "string", "description": "Optional use-case routing chain that replaces the research pipeline with an ordered tool sequence: market_intelligence, academic_workflow, financial_research, social_listening, link_rescue, research_assistant, location_research" }
                     },
                     "required": ["query"]
                 })),
@@ -588,28 +587,28 @@ impl ToolHandler for SearchToolsHandler {
             "research" => {
                 let input: search::ResearchInput = serde_json::from_value(args)
                     .map_err(|e| HandlerError::InvalidParams(e.to_string()))?;
-                search::execute_research(input, &self.context.database)
+                search::execute_research(input, self.context.clone())
                     .await
                     .map_err(|e| HandlerError::ExecutionFailed(e.to_string()))
             }
             "quick_research" => {
                 let input: search::QuickResearchInput = serde_json::from_value(args)
                     .map_err(|e| HandlerError::InvalidParams(e.to_string()))?;
-                search::execute_quick_research(input, &self.context.database)
+                search::execute_quick_research(input, self.context.clone())
                     .await
                     .map_err(|e| HandlerError::ExecutionFailed(e.to_string()))
             }
             "deep_research" => {
                 let input: search::DeepResearchInput = serde_json::from_value(args)
                     .map_err(|e| HandlerError::InvalidParams(e.to_string()))?;
-                search::execute_deep_research(input, &self.context.database)
+                search::execute_deep_research(input, self.context.clone())
                     .await
                     .map_err(|e| HandlerError::ExecutionFailed(e.to_string()))
             }
             "find_error_resolution" => {
                 let input: search::FindErrorResolutionInput = serde_json::from_value(args)
                     .map_err(|e| HandlerError::InvalidParams(e.to_string()))?;
-                search::execute_find_error_resolution(input, &self.context.database)
+                search::execute_find_error_resolution(input, self.context.clone())
                     .await
                     .map_err(|e| HandlerError::ExecutionFailed(e.to_string()))
             }

@@ -96,6 +96,28 @@ impl EvolutionEngine {
         }
     }
 
+    /// Run a database-backed persistence step for evolution records
+    /// (Architecture §26.21: evolution_candidates / evaluations / history /
+    /// promotions are durable). Database failures are logged, never propagated:
+    /// the in-memory behavior state remains authoritative for this process.
+    fn with_evolution_db(&self, f: impl FnOnce(&rusqlite::Connection) -> anyhow::Result<()>) {
+        match crate::database::sqlite::SqliteDatabase::initialize() {
+            Ok(db) => match db.connection() {
+                Ok(conn) => {
+                    if let Err(e) = f(&conn) {
+                        tracing::warn!(error = %e, "Evolution database persistence failed");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "Evolution database connection unavailable");
+                }
+            },
+            Err(e) => {
+                tracing::warn!(error = %e, "Evolution database unavailable");
+            }
+        }
+    }
+
     /// Create a behavior from an insight
     pub async fn create_behavior_from_insight(&self, insight: &Insight) -> Result<Behavior> {
         // Wire create_behavior: use canonical creation path
@@ -173,14 +195,33 @@ impl EvolutionEngine {
         let behavior_id = behavior.id.clone();
         behaviors.insert(behavior_id.clone(), behavior.clone());
 
+        // Wire evolution_candidates (Architecture §26.21): persist the
+        // candidate row so behavior evolution is durably auditable.
+        self.with_evolution_db(|conn| {
+            crate::database::repositories::insert_evolution_candidate(
+                conn,
+                &behavior.name,
+                &behavior.description,
+                &format!("{:?}", behavior.action),
+                "proposed",
+                &format!("behavior_id:{} created by evolution engine", behavior.id),
+            )
+        });
+
         tracing::info!("Created behavior: {}", behavior_id);
         Ok(behavior)
     }
 
     /// Record application result
     pub async fn record_result(&self, behavior_id: &str, success: bool) -> Result<()> {
-        let (success_flag, id) = {
+        let (success_flag, id, transitions, outcome_confidence) = {
             let mut behaviors = self.behaviors.write().await;
+            // Status transitions triggered by this application, persisted to
+            // evolution_history / evolution_promotions (Architecture §26.21).
+            let mut transitions: Vec<String> = Vec::new();
+            // Confidence after the transitions, persisted to
+            // evolution_evaluations when the behavior existed.
+            let mut outcome_confidence: Option<f32> = None;
             if let Some(behavior) = behaviors.get_mut(behavior_id) {
                 if success {
                     behavior.record_success();
@@ -190,6 +231,7 @@ impl EvolutionEngine {
                         && behavior.application_count >= self.config.applications_before_practice
                     {
                         behavior.start_practicing();
+                        transitions.push("promoted:practicing".to_string());
                         tracing::info!("Behavior {} promoted to practicing", behavior_id);
                     }
                 } else {
@@ -201,6 +243,7 @@ impl EvolutionEngine {
                         self.config.unused_threshold_days,
                     ) {
                         behavior.deprecate();
+                        transitions.push("deprecated:failure_threshold".to_string());
                         tracing::warn!("Behavior {} deprecated due to failures", behavior_id);
                     }
                 }
@@ -212,6 +255,7 @@ impl EvolutionEngine {
                 ) && behavior.status == BehaviorStatus::Candidate
                 {
                     behavior.activate();
+                    transitions.push("promoted:active".to_string());
                     tracing::info!("Behavior {} promoted to active", behavior_id);
                 }
 
@@ -221,11 +265,50 @@ impl EvolutionEngine {
                     && behavior.confidence >= 0.9
                 {
                     behavior.integrate();
+                    transitions.push("promoted:integrated".to_string());
                     tracing::info!("Behavior {} integrated", behavior_id);
                 }
+                outcome_confidence = Some(behavior.confidence);
             }
-            (success, behavior_id.to_string())
+            (
+                success,
+                behavior_id.to_string(),
+                transitions,
+                outcome_confidence,
+            )
         };
+
+        // Wire evolution_evaluations / evolution_history / evolution_promotions
+        // (Architecture §26.21): durably record this application's outcome and
+        // every status transition it triggered. The closure borrows `id` and
+        // `transitions`; the borrow ends here so `id` can still feed the
+        // contradicting-evidence wiring below.
+        if let Some(confidence) = outcome_confidence {
+            let outcome_label = if success_flag { "success" } else { "failure" };
+            self.with_evolution_db(|conn| {
+                crate::database::repositories::insert_evolution_evaluation(
+                    conn,
+                    &id,
+                    "behavior application result",
+                    outcome_label,
+                    confidence,
+                )?;
+                for transition in &transitions {
+                    crate::database::repositories::insert_evolution_history(
+                        conn,
+                        &id,
+                        transition,
+                        outcome_label,
+                    )?;
+                    if transition.starts_with("promoted:") {
+                        crate::database::repositories::insert_evolution_promotion(
+                            conn, &id, transition, true,
+                        )?;
+                    }
+                }
+                Ok(())
+            });
+        }
 
         // Wire update_priority: adjust priority upward on success (after dropping lock to avoid deadlock)
         if success_flag {
@@ -408,9 +491,10 @@ impl EvolutionEngine {
                 continue;
             }
             if let Some(effectiveness) = self.get_effectiveness(&behavior.id).await
-                && effectiveness > 0.0 {
-                    suggestions.push(behavior);
-                }
+                && effectiveness > 0.0
+            {
+                suggestions.push(behavior);
+            }
             if suggestions.len() >= 5 {
                 break;
             }
@@ -507,29 +591,29 @@ impl EvolutionEngine {
 
         let source = behaviors.remove(source_id);
         if let Some(source) = source
-            && let Some(target) = behaviors.get_mut(target_id) {
-                // Transfer evidence from source to target
-                if let Some(evidence) = self.evidence.read().await.get(source_id) {
-                    let mut evidence_store = self.evidence.write().await;
-                    evidence_store
-                        .entry(target_id.to_string())
-                        .or_insert_with(Vec::new)
-                        .extend(evidence.clone());
-                }
-
-                // Transfer applications
-                target.application_count += source.application_count;
-                target.success_count += source.success_count;
-                target.updated_at = Utc::now();
-
-                // Recalculate confidence
-                if target.application_count > 0 {
-                    target.confidence =
-                        target.success_count as f32 / target.application_count as f32;
-                }
-
-                tracing::info!("Merged behavior {} into {}", source_id, target_id);
+            && let Some(target) = behaviors.get_mut(target_id)
+        {
+            // Transfer evidence from source to target
+            if let Some(evidence) = self.evidence.read().await.get(source_id) {
+                let mut evidence_store = self.evidence.write().await;
+                evidence_store
+                    .entry(target_id.to_string())
+                    .or_insert_with(Vec::new)
+                    .extend(evidence.clone());
             }
+
+            // Transfer applications
+            target.application_count += source.application_count;
+            target.success_count += source.success_count;
+            target.updated_at = Utc::now();
+
+            // Recalculate confidence
+            if target.application_count > 0 {
+                target.confidence = target.success_count as f32 / target.application_count as f32;
+            }
+
+            tracing::info!("Merged behavior {} into {}", source_id, target_id);
+        }
 
         Ok(())
     }

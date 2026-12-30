@@ -110,9 +110,12 @@ impl BackgroundWorkerSystem {
                 crate::scheduler::SchedulingMode::Immediate,
             );
             if submitted {
-                tracing::info!("Worker: memory scheduled");
+                tracing::info!(target: "runtime", "Worker: memory scheduled");
             } else {
-                tracing::warn!("Worker: memory scheduling failed (capacity full)");
+                tracing::warn!(
+                    target: "runtime",
+                    "Worker: memory scheduling failed (capacity full)"
+                );
             }
         }
         if self.learning_worker.enabled {
@@ -128,9 +131,12 @@ impl BackgroundWorkerSystem {
                 crate::scheduler::SchedulingMode::Immediate,
             );
             if submitted {
-                tracing::info!("Worker: learning scheduled");
+                tracing::info!(target: "runtime", "Worker: learning scheduled");
             } else {
-                tracing::warn!("Worker: learning scheduling failed (capacity full)");
+                tracing::warn!(
+                    target: "runtime",
+                    "Worker: learning scheduling failed (capacity full)"
+                );
             }
         }
         if self.experience_worker.enabled {
@@ -146,9 +152,12 @@ impl BackgroundWorkerSystem {
                 crate::scheduler::SchedulingMode::Immediate,
             );
             if submitted {
-                tracing::info!("Worker: experience scheduled");
+                tracing::info!(target: "runtime", "Worker: experience scheduled");
             } else {
-                tracing::warn!("Worker: experience scheduling failed (capacity full)");
+                tracing::warn!(
+                    target: "runtime",
+                    "Worker: experience scheduling failed (capacity full)"
+                );
             }
         }
         if self.knowledge_graph_worker.enabled {
@@ -164,9 +173,12 @@ impl BackgroundWorkerSystem {
                 crate::scheduler::SchedulingMode::Immediate,
             );
             if submitted {
-                tracing::info!("Worker: knowledge graph scheduled");
+                tracing::info!(target: "runtime", "Worker: knowledge graph scheduled");
             } else {
-                tracing::warn!("Worker: knowledge graph scheduling failed (capacity full)");
+                tracing::warn!(
+                    target: "runtime",
+                    "Worker: knowledge graph scheduling failed (capacity full)"
+                );
             }
         }
         if self.maintenance_scheduler.worker().enabled {
@@ -182,28 +194,123 @@ impl BackgroundWorkerSystem {
                 crate::scheduler::SchedulingMode::Immediate,
             );
             if submitted {
-                tracing::info!("Worker: maintenance scheduled");
+                tracing::info!(target: "runtime", "Worker: maintenance scheduled");
             } else {
-                tracing::warn!("Worker: maintenance scheduling failed (capacity full)");
+                tracing::warn!(
+                    target: "runtime",
+                    "Worker: maintenance scheduling failed (capacity full)"
+                );
             }
         }
 
         let results = self.process_tasks(db);
         for (task_id, success) in &results {
-            tracing::info!(task_id, success, "Worker task executed");
+            tracing::info!(target: "runtime", task_id, success, "Worker task executed");
         }
     }
 
     /// Process pending tasks from the supervisor and run scheduled maintenance.
     /// Per Architecture §23.7: workers execute tasks asynchronously with DB-backed results.
+    /// Per Architecture §23.8: queued tasks, completions, failures, and live
+    /// worker state are persisted through the SQLite worker-coordination tables
+    /// ([`crate::database::repositories`]). Coordination bookkeeping failures
+    /// are logged, never fatal to the cognitive pipeline.
     pub fn process_tasks(&mut self, db: &SqliteDatabase) -> Vec<(String, bool)> {
+        // §23.8 pre-execution: record the queued tasks and mark the worker
+        // system as processing. The immutable borrow from pending_tasks() ends
+        // with the loop, before execute_pending() takes &mut self.
+        let coord_conn = db.connection().ok();
+        if let Some(conn) = coord_conn.as_ref() {
+            for task in self.supervisor.pending_tasks() {
+                let payload = task.payload.to_string();
+                if let Err(err) = crate::database::repositories::insert_worker_task(
+                    conn,
+                    task.worker_type.label(),
+                    task.priority.label(),
+                    Some(payload.as_str()),
+                ) {
+                    tracing::warn!(
+                        target: "runtime",
+                        task_id = %task.task_id,
+                        error = %err,
+                        "Worker task coordination record failed"
+                    );
+                }
+            }
+            if let Err(err) = crate::database::repositories::upsert_worker_status(
+                conn,
+                "worker_system",
+                "processing",
+                None,
+            ) {
+                tracing::warn!(
+                    target: "runtime",
+                    error = %err,
+                    "Worker status coordination record failed"
+                );
+            }
+        } else {
+            tracing::warn!(
+                target: "runtime",
+                "Worker coordination DB unavailable; skipping pre-execution records"
+            );
+        }
+
         let results = self.supervisor.execute_pending();
+
+        // §23.8 post-execution: record completions, failures, and the settled
+        // worker state.
+        if let Some(conn) = coord_conn.as_ref() {
+            for (task_id, success) in &results {
+                if *success {
+                    if let Err(err) = crate::database::repositories::insert_worker_history(
+                        conn,
+                        task_id.as_str(),
+                        "worker_system",
+                        "task completed",
+                        None,
+                    ) {
+                        tracing::warn!(
+                            target: "runtime",
+                            task_id = %task_id,
+                            error = %err,
+                            "Worker history coordination record failed"
+                        );
+                    }
+                } else if let Err(err) = crate::database::repositories::insert_worker_error(
+                    conn,
+                    "worker_system",
+                    Some(task_id.as_str()),
+                    "task reported failure",
+                ) {
+                    tracing::warn!(
+                        target: "runtime",
+                        task_id = %task_id,
+                        error = %err,
+                        "Worker error coordination record failed"
+                    );
+                }
+            }
+            if let Err(err) = crate::database::repositories::upsert_worker_status(
+                conn,
+                "worker_system",
+                "idle",
+                None,
+            ) {
+                tracing::warn!(
+                    target: "runtime",
+                    error = %err,
+                    "Worker status coordination record failed"
+                );
+            }
+        }
 
         let maintenance_results = self.maintenance_scheduler.run_maintenance(db);
         match maintenance_results {
             Ok(results) => {
                 for result in &results {
                     tracing::info!(
+                        target: "runtime",
                         task = %result.task_type,
                         success = result.success,
                         records = result.records_affected,
@@ -213,7 +320,7 @@ impl BackgroundWorkerSystem {
                 }
             }
             Err(e) => {
-                tracing::error!("Maintenance failed: {}", e);
+                tracing::error!(target: "runtime", "Maintenance failed: {e}");
             }
         }
 
@@ -246,6 +353,7 @@ impl BackgroundWorkerSystem {
         // memories, apply forgetting policy.
         let promoted = engine.restructure();
         tracing::info!(
+            target: "runtime",
             promoted_count = promoted,
             "Memory promotion cycle completed"
         );
@@ -256,11 +364,15 @@ impl BackgroundWorkerSystem {
         // Apply additional forgetting policy.
         let forgotten = engine.apply_forgetting();
         tracing::info!(
+            target: "runtime",
             forgotten_count = forgotten.len(),
             "Memory forgetting cycle completed"
         );
 
-        tracing::info!("Autonomous memory promotion and consolidation cycle finished");
+        tracing::info!(
+            target: "runtime",
+            "Autonomous memory promotion and consolidation cycle finished"
+        );
     }
 }
 
@@ -270,6 +382,7 @@ impl BackgroundWorkerSystem {
 pub fn run_memory_maintenance_cycle(engine: &crate::memory::MemoryEngine) {
     let promoted = engine.restructure();
     tracing::info!(
+        target: "runtime",
         promoted_count = promoted,
         "Memory promotion cycle completed"
     );
@@ -278,9 +391,13 @@ pub fn run_memory_maintenance_cycle(engine: &crate::memory::MemoryEngine) {
 
     let forgotten = engine.apply_forgetting();
     tracing::info!(
+        target: "runtime",
         forgotten_count = forgotten.len(),
         "Memory forgetting cycle completed"
     );
 
-    tracing::info!("Autonomous memory promotion and consolidation cycle finished");
+    tracing::info!(
+        target: "runtime",
+        "Autonomous memory promotion and consolidation cycle finished"
+    );
 }

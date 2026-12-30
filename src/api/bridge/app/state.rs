@@ -97,6 +97,11 @@ pub struct App {
     /// promotion, consolidation, contradiction, decay, archival).
     /// Per Architecture §8-9: memory SHALL support all seven lifecycle ops.
     pub(crate) memory_engine: std::sync::Arc<MemoryEngine>,
+
+    /// External configuration loaded at startup (Architecture Chapter 31,
+    /// "Configuration Management"). Its profile drives bootstrap config
+    /// validation and the eleven category values inform runtime behavior.
+    pub(crate) config: crate::config::Config,
 }
 
 impl App {
@@ -145,5 +150,10 @@ impl App {
     /// Get the unified Memory Engine (Architecture §8-9).
     pub fn memory_engine(&self) -> &Arc<crate::memory::MemoryEngine> {
         &self.memory_engine
+    }
+
+    /// Get the external configuration loaded at startup (Chapter 31).
+    pub fn config(&self) -> &crate::config::Config {
+        &self.config
     }
 }

@@ -43,14 +43,8 @@ fn list_memories(args: &[String]) -> Result<()> {
     output::section_header(&format!("Recent Memories ({} total)", memories.len()));
 
     for (i, m) in memories.iter().enumerate() {
-        output::numbered_item(
-            i + 1,
-            &format!(
-                "[{:?}] {}",
-                m.memory_type,
-                &m.content[..m.content.len().min(80)]
-            ),
-        );
+        let preview: String = m.content.chars().take(80).collect();
+        output::numbered_item(i + 1, &format!("[{:?}] {}", m.memory_type, preview));
         output::kv("Confidence", format!("{:.2}", m.confidence));
         output::kv("Importance", format!("{:.2}", m.importance));
         println!();
@@ -79,11 +73,8 @@ fn search_memories(args: &[String]) -> Result<()> {
     ));
 
     for m in &results {
-        output::list_item(&format!(
-            "[{:?}] {}",
-            m.memory_type,
-            &m.content[..m.content.len().min(80)]
-        ));
+        let preview: String = m.content.chars().take(80).collect();
+        output::list_item(&format!("[{:?}] {}", m.memory_type, preview));
     }
 
     Ok(())

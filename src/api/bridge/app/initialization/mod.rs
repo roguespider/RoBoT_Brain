@@ -27,6 +27,7 @@ pub mod reflection_diagnostics;
 pub mod reflection_surface_diagnostics;
 pub mod reputation_diagnostics;
 pub mod scheduler_diagnostics;
+pub mod security_init;
 pub mod sub_health_log;
 pub mod worker_diagnostics;
 pub mod workers;
@@ -44,16 +45,113 @@ use crate::workers::BackgroundWorkerSystem;
 
 use super::state::App;
 
+/// Record a startup phase duration (Architecture Chapter 31, Bootstrap
+/// Manager "Initialization timing").
+///
+/// Always emits a `startup`-target tracing event with the step name and
+/// duration; additionally persists a row to the `metrics` table when a
+/// database connection is available (best-effort: metric bookkeeping never
+/// fails startup).
+fn record_startup_phase(
+    database: Option<&Arc<crate::database::sqlite::SqliteDatabase>>,
+    step: &str,
+    elapsed: std::time::Duration,
+) {
+    let duration_ms = elapsed.as_millis() as u64;
+    tracing::info!(
+        target: "startup",
+        step,
+        duration_ms,
+        "Startup phase completed"
+    );
+    let Some(db) = database else {
+        return;
+    };
+    let Ok(conn) = db.connection() else {
+        tracing::debug!(
+            target: "startup",
+            "Startup metric for phase {step} not persisted: no database connection"
+        );
+        return;
+    };
+    let metric_id = uuid::Uuid::new_v4().to_string();
+    if let Err(e) = crate::database::queries::diagnostics::insert_metric(
+        &conn,
+        &metric_id,
+        step,
+        duration_ms as f64,
+        "ms",
+    ) {
+        tracing::warn!(target: "startup", "Failed to record startup metric for phase {step}: {e}");
+    }
+}
+
 impl App {
     /// Build the application.
     pub async fn new() -> Result<Self> {
+        let new_start = std::time::Instant::now();
+
+        // Ensure the standardized deployment directory layout exists before
+        // any subsystem writes files (Architecture Chapter 31, "Directory
+        // Structure").
+        let paths_start = std::time::Instant::now();
+        let path_manager = crate::deployment::paths::PathManager::new()?;
+        path_manager.create_all()?;
+        record_startup_phase(None, "create_directories", paths_start.elapsed());
+
+        // Load external configuration FIRST (Chapter 31 bootstrap process:
+        // Configuration precedes all subsystem initialization).
+        let config_start = std::time::Instant::now();
+        let config = crate::config::load_config(crate::config::RuntimeProfile::Development);
+        record_startup_phase(None, "load_config", config_start.elapsed());
+        crate::api::bridge::logging::apply_logging_config(config.logging.json);
+        // Apply the configured log level to the live filter (Architecture
+        // §29.21: logging level is a safe hot-reload setting; the
+        // ConfigHotReload maintenance task keeps it current afterwards).
+        if let Err(e) = crate::api::bridge::logging::apply_log_level(&config.logging.level) {
+            tracing::warn!(target: "startup", error = %e, "Configured log level not applied");
+        }
+        tracing::info!(
+            target: "startup",
+            profile = ?config.profile,
+            log_json = config.logging.json,
+            "Configuration ready"
+        );
+        tracing::info!(
+            target: "security",
+            require_workflow_gate = config.security.require_workflow_gate,
+            "Security configuration loaded"
+        );
+        // Security layer verification at startup (Architecture Chapter 25):
+        // boot the global capability store and exercise each security
+        // subsystem so an enforcement regression surfaces at startup rather
+        // than at first use.
+        let security_start = std::time::Instant::now();
+        crate::api::bridge::app::initialization::security_init::verify_security_layer();
+        record_startup_phase(None, "security_verification", security_start.elapsed());
+        tracing::info!(
+            target: "audio",
+            whisper_model = %config.audio.whisper_model,
+            enable_transcription = config.audio.enable_transcription,
+            "Audio configuration loaded"
+        );
+        tracing::info!(
+            target: "vision",
+            enable_vision = config.vision.enable_vision,
+            "Vision configuration loaded"
+        );
+
         // Initialize database
+        let db_start = std::time::Instant::now();
         let database = crate::api::bridge::app::initialization::db::init_database()?;
+        record_startup_phase(None, "init_database", db_start.elapsed());
 
         // Build core infrastructure (personality, bus, coordinator, recorder, queue, workers)
+        let core_start = std::time::Instant::now();
         let (core, event_handler) =
             crate::api::bridge::app::initialization::core::build_core(database.clone());
         tracing::info!(
+            target: "runtime",
             "Event handler running: {} bus subscriber(s)",
             event_handler.subscriber_count()
         );
@@ -69,28 +167,27 @@ impl App {
         // Rebind to the Arc held by CoreInfra so the field stays live and both
         // halves of initialization share the exact same database handle.
         let database = core.database.clone();
-        tracing::info!("Core infrastructure ready: coordinator shares core metrics collector");
+        tracing::info!(
+            target: "startup",
+            "Core infrastructure ready: coordinator shares core metrics collector"
+        );
         core_metrics.set_gauge_sync("system.startup.core_infra_ready", 1.0);
         // Wire pipeline functions to eliminate dead-code warnings
         crate::execution::wire_pipeline();
-
-        // Wire tool engine permissions, retry policy, and experience integration into production paths
-        crate::tool_engine::wire_permissions();
-        crate::tool_engine::wire_retry_policy();
-        crate::tool_engine::wire_experience_integration();
-
-        // Wire context engine into production paths
-        crate::context_engine::wire_context_engine();
+        record_startup_phase(Some(&database), "core_infra", core_start.elapsed());
 
         // Build learning engines (reflection, hypothesis, evolution, metrics)
+        let engines_start = std::time::Instant::now();
         let engines = crate::api::bridge::app::initialization::engines::build_engines();
         let reflection_engine = engines.reflection_engine;
         let hypothesis_engine_for_subscriber = engines.hypothesis_engine_for_subscriber;
         let hypothesis_engine = engines.hypothesis_engine;
         let evolution_engine = engines.evolution_engine;
         let metrics = engines.metrics;
+        record_startup_phase(Some(&database), "engines", engines_start.elapsed());
 
         // Register all observers and dispatch restored jobs
+        let workers_start = std::time::Instant::now();
         crate::api::bridge::app::initialization::workers::setup_workers(
             &worker_manager,
             &bus,
@@ -98,8 +195,10 @@ impl App {
             &hypothesis_engine,
         )
         .await?;
+        record_startup_phase(Some(&database), "workers_setup", workers_start.elapsed());
 
         // Build knowledge/skills/coordinator/event-subscriber/reflection pipeline
+        let learning_start = std::time::Instant::now();
         let learning = crate::api::bridge::app::initialization::learning::build_learning_pipeline(
             &database,
             &reflection_engine,
@@ -118,10 +217,16 @@ impl App {
         let event_subscriber = learning.event_subscriber;
         let reflection_pipeline = learning.reflection_pipeline;
         start_event_subscriber(bus.clone(), event_subscriber);
-        tracing::info!("Event subscriber started for learning pipeline");
+        tracing::info!(target: "startup", "Event subscriber started for learning pipeline");
+        record_startup_phase(
+            Some(&database),
+            "learning_pipeline",
+            learning_start.elapsed(),
+        );
 
         // Build memory system and scheduler
         // Create memory hierarchy first so it can be passed to scheduler
+        let memory_start = std::time::Instant::now();
         let memory_hierarchy =
             Arc::new(Mutex::new(crate::memory::hierarchy::MemoryHierarchy::new()));
         // Initialize Confidence System (Architecture §19)
@@ -162,6 +267,7 @@ impl App {
         let mut memory_engine = memory_engine;
         memory_engine.init_retrieval(database.clone());
         let memory_engine = Arc::new(memory_engine);
+        record_startup_phase(Some(&database), "memory_system", memory_start.elapsed());
 
         // Create planning system (Architecture §4.03.5, §10)
         let policy_engine = Arc::new(PolicyEngine::new());
@@ -169,6 +275,7 @@ impl App {
         // Initialize BackgroundWorkerSystem and wire WorkerSupervisor scheduling
         // (Architecture §23.7: workers SHALL be scheduled with Immediate/Scheduled/ResourceBased modes).
         // Wire initial maintenance and learning tasks into the supervisor.
+        let worker_system_start = std::time::Instant::now();
         let mut worker_system = BackgroundWorkerSystem::new();
         worker_system.start_workers(&database);
 
@@ -187,9 +294,9 @@ impl App {
         );
         let submitted_mem = schedule_task(&mut worker_system.supervisor, mem_task, imm_sched);
         if submitted_mem {
-            tracing::info!("Worker: memory consolidation scheduled");
+            tracing::info!(target: "runtime", "Worker: memory consolidation scheduled");
         } else {
-            tracing::warn!("Worker: memory consolidation scheduling failed (capacity full)");
+            tracing::warn!(target: "runtime", "Worker: memory consolidation scheduling failed (capacity full)");
         }
 
         let sched_delayed = SchedulingMode::Scheduled(chrono::Utc::now().timestamp() + 300);
@@ -201,26 +308,41 @@ impl App {
         );
         let submitted_kg = schedule_task(&mut worker_system.supervisor, kg_task, sched_delayed);
         if submitted_kg {
-            tracing::info!("Worker: knowledge graph health scheduled");
+            tracing::info!(target: "runtime", "Worker: knowledge graph health scheduled");
         } else {
-            tracing::warn!("Worker: knowledge graph health scheduling failed (capacity full)");
+            tracing::warn!(target: "runtime", "Worker: knowledge graph health scheduling failed (capacity full)");
         }
 
         let pending = worker_system.supervisor.pending_tasks().len();
         let running = worker_system.supervisor.running_tasks().len();
         tracing::info!(
+            target: "startup",
             "BackgroundWorkerSystem initialized: workers_started={}, pending_tasks={}",
             running,
             pending
         );
+        record_startup_phase(
+            Some(&database),
+            "worker_system",
+            worker_system_start.elapsed(),
+        );
 
         // Policy engine: load production defaults (management-method
         // verification runs only via explicit diagnostics).
+        let policy_start = std::time::Instant::now();
         policy::setup_policy_engine(&policy_engine).await;
+        record_startup_phase(Some(&database), "policy_engine", policy_start.elapsed());
+
+        // Human approval queue (Architecture Chapter 12 "Human Approval"):
+        // ONE shared instance — the workflow engine gates sensitive step
+        // actions on it (producer side) and the human action path resolves
+        // its requests (consumer side, via CooboploopToolsHandler).
+        let approval_queue = crate::execution::approval::ApprovalQueue::new();
 
         // Build planner, workflow engine, and ACP router/registry.
         // Pass the core MetricsCollector (the one the ExperienceCoordinator
         // records into) so planner/workflow metrics land in the same store.
+        let acp_start = std::time::Instant::now();
         let memory_retrieval_arc = Arc::clone(&memory_retrieval);
         let (planner, workflow_engine, acp_router, acp_registry) =
             workflow_acp::setup_planner_workflow_acp(
@@ -230,8 +352,10 @@ impl App {
                 &policy_engine,
                 &shared_personality,
                 Some(memory_retrieval_arc),
+                approval_queue.clone(),
             )
             .await;
+        record_startup_phase(Some(&database), "planner_workflow_acp", acp_start.elapsed());
 
         // Clone database and knowledge_store before moving into McpContext,
         // so they remain available for ContextEngine wiring.
@@ -245,8 +369,10 @@ impl App {
         ));
 
         // Initialize Storage Architecture (Architecture Chapter 21)
+        let mcp_start = std::time::Instant::now();
         let storage = crate::storage::initialize_storage_layers();
         tracing::info!(
+            target: "startup",
             hot_retention_days = 7,
             warm_retention_days = 30,
             cold_retention_days = 365,
@@ -280,6 +406,7 @@ impl App {
             shared_personality: Arc::clone(&shared_personality),
             world_model: Arc::clone(&world_model),
             enforcer,
+            approval_queue,
             conversation_engine: conversation_engine_arc.clone(),
             storage: storage.clone(),
         });
@@ -303,19 +430,19 @@ impl App {
         let identity = conversation_engine.start_session(conv_id, session_id);
         // Use identity correlation_id for tracing
         let identity_uri = identity.correlation_id;
-        tracing::debug!("Conversation init: identity_uri={}", identity_uri);
+        tracing::debug!(target: "runtime", "Conversation init: identity_uri={}", identity_uri);
         let state = conversation_engine
             .process_interaction(conv_id, "init_interaction")
             .unwrap_or(crate::conversation::ConversationState::Failed);
-        tracing::debug!("Conversation init: state={:?}", state);
+        tracing::debug!(target: "runtime", "Conversation init: state={:?}", state);
         conversation_engine.complete_interaction(conv_id);
         // Exercise full lifecycle and session management (Architecture Ch 6.10)
-        let session = conversation_engine.get_session(conv_id).cloned();
+        let mut session = conversation_engine.get_session(conv_id).cloned();
         // Exercise session helpers
-        if let Some(ref sess) = session {
+        if let Some(ref mut sess) = session {
             let topic_result =
                 crate::conversation::ConversationEngine::track_topic(sess, "test_topic");
-            tracing::debug!("Conversation init: topic_result={}", topic_result);
+            tracing::debug!(target: "runtime", "Conversation init: topic_result={}", topic_result);
             // Exercise add_goal and add_context_reference
             let mut writable_session = sess.clone();
             writable_session.add_goal("test_goal");
@@ -328,6 +455,7 @@ impl App {
             conversation_engine.process_full_lifecycle(conv_id, "init_full_lifecycle");
         let session_mut = conversation_engine.get_session_mut(conv_id);
         tracing::debug!(
+            target: "runtime",
             "Conversation init: full_lifecycle={:?} session_mut={:?}",
             full_lifecycle_result,
             session_mut.is_some()
@@ -343,20 +471,29 @@ impl App {
                 .cloned()
                 .unwrap_or_else(|| fallback_session.clone()),
         );
-        tracing::debug!("Conversation init: persist_result={:?}", persist_result);
+        tracing::debug!(target: "runtime", "Conversation init: persist_result={:?}", persist_result);
         // Exercise session loading
         let loaded = crate::conversation::load_session("loaded_session");
-        tracing::debug!("Conversation init: loaded={:?}", loaded.is_some());
+        tracing::debug!(target: "runtime", "Conversation init: loaded={:?}", loaded.is_some());
+        conversation_engine.complete_interaction(conv_id);
         // Conversation engine initialized and lifecycle exercised above
         drop(conversation_engine);
+        record_startup_phase(Some(&database), "mcp_context", mcp_start.elapsed());
 
-        tracing::info!("RoBoT initialized successfully");
+        tracing::info!(target: "startup", "RoBoT initialized successfully");
 
         // Run autonomous memory promotion and consolidation cycle (Architecture §17).
         // Wires MemoryHierarchy::promote_record() into production via the memory engine.
+        let maintenance_start = std::time::Instant::now();
         crate::workers::run_memory_maintenance_cycle(memory_engine.as_ref());
+        record_startup_phase(
+            Some(&database),
+            "memory_maintenance",
+            maintenance_start.elapsed(),
+        );
 
         // Goal-driven agent loop + App struct (Architecture §5.7)
+        let assembly_start = std::time::Instant::now();
         let app = agent_loop::create_app(agent_loop::AgentLoopSystems {
             mcp_context,
             shared_personality,
@@ -374,36 +511,93 @@ impl App {
             worker_system,
             storage,
             memory_engine,
+            config,
         });
+        record_startup_phase(
+            Some(&app.mcp_context.database),
+            "app_assembly",
+            assembly_start.elapsed(),
+        );
+        let total_ms = new_start.elapsed().as_millis() as u64;
+        tracing::info!(
+            target: "startup",
+            total_duration_ms = total_ms,
+            "App::new complete"
+        );
 
         Ok(app)
     }
 
     /// Start the runtime.
-    pub async fn run(self) -> Result<()> {
+    pub async fn run(mut self) -> Result<()> {
+        let run_start = std::time::Instant::now();
+
         // Run deployment bootstrap verification (Architecture Chapter 31).
-        // Verifies all initialization steps completed successfully.
-        match crate::deployment::run_bootstrap().await {
+        // Verifies all initialization steps completed successfully, using
+        // the runtime profile from the loaded configuration.
+        match crate::deployment::run_bootstrap(self.config.profile).await {
             Ok(boot) => {
                 tracing::info!(
+                    target: "startup",
                     completed_steps = ?boot.completed_steps,
                     failed_steps = ?boot.failed_steps,
                     "Deployment bootstrap verified"
                 );
             }
             Err(e) => {
-                tracing::warn!("Deployment bootstrap verification failed: {}", e);
+                tracing::warn!(
+                    target: "startup",
+                    "Deployment bootstrap verification failed: {e}"
+                );
                 // Non-fatal: App::new() already initialized all subsystems.
             }
         }
 
-        // Production startup: no subsystem probes or self-checks run here.
-        // All diagnostics are available explicitly via `robot diagnose`
-        // (P2-001A/P2-001C).
+        // Startup diagnostics (P2-001C): explicit subsystem verification
+        // runs once, after the app is fully built and before serving
+        // begins, so the deployment lifecycle is fully observable
+        // (Chapter 31: Startup diagnostics).
+        let diagnostics =
+            crate::api::bridge::app::initialization::diagnostics::run_startup_diagnostics(&self)
+                .await;
+        tracing::info!(
+            target: "startup",
+            passed = diagnostics.passed,
+            failed = diagnostics.failed,
+            "Startup diagnostics complete"
+        );
+        // Deployment lifecycle audit (Chapter 31): record the
+        // startup-diagnostics result in the architecture trace.
+        let diagnostics_flow = format!(
+            "passed={} failed={}",
+            diagnostics.passed, diagnostics.failed
+        );
+        if let Err(e) = crate::common::principles::trace::record_deployment_trace(
+            &self.mcp_context.database,
+            "startup_diagnostics",
+            &diagnostics_flow,
+            "deployment-lifecycle",
+        )
+        .await
+        {
+            tracing::warn!(
+                target: "startup",
+                "Failed to record startup diagnostics trace: {e}"
+            );
+        }
+
+        // Remaining runtime startup (scheduler spawn + MCP serve).
+        let startup_ms = run_start.elapsed().as_millis() as u64;
+        record_startup_phase(
+            Some(&self.mcp_context.database),
+            "runtime_start",
+            std::time::Duration::from_millis(startup_ms),
+        );
 
         // Access conversation engine to keep field live (Architecture Ch 6)
         let session_count = self.conversation_session_count();
         tracing::debug!(
+            target: "runtime",
             "Conversation engine accessed: session_count={}",
             session_count
         );
@@ -416,16 +610,32 @@ impl App {
         let scheduler = self.mcp_context.scheduler.clone();
         tokio::spawn(async move {
             if let Err(e) = scheduler.run().await {
-                tracing::error!("Scheduler error: {}", e);
+                tracing::error!(target: "runtime", "Scheduler error: {}", e);
             }
         });
 
         // Run the MCP server with stdio transport
-        run_stdio_server(
+        let server_result = run_stdio_server(
             env!("CARGO_PKG_NAME"),
             env!("CARGO_PKG_VERSION"),
             self.mcp_context.clone(),
         )
+        .await;
+
+        // Graceful shutdown: reverse of bootstrap (Architecture Chapter 31) —
+        // stop workers, checkpoint database, clean temp files, close connection.
+        match crate::deployment::graceful_shutdown(
+            &self.mcp_context.database,
+            &mut self.worker_system,
+        )
         .await
+        {
+            Ok(()) => tracing::info!(target: "shutdown", "Deployment graceful shutdown complete"),
+            Err(e) => {
+                tracing::error!(target: "shutdown", "Deployment graceful shutdown failed: {e}")
+            }
+        }
+
+        server_result
     }
 }

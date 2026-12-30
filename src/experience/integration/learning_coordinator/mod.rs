@@ -36,6 +36,10 @@ use crate::experience::reflection::ReflectionEngine;
 use crate::experience::reputation::score::Reputation;
 use crate::experience::types::Experience;
 use crate::knowledge::KnowledgeStore;
+use crate::learning::working_memory::{MemoryItemType, WorkingMemory as LearningWorkingMemory};
+
+/// Maximum items tracked in the learning working memory.
+const LEARNING_WORKING_MEMORY_MAX_ITEMS: usize = 1000;
 
 /// Learning Coordinator - Main orchestrator for the learning pipeline
 ///
@@ -70,6 +74,11 @@ pub struct LearningCoordinator {
 
     // Skill registry for skill updates
     skill_registry: Option<Arc<SkillRegistry>>,
+
+    // Learning working memory: tracks active learning context with a state
+    // machine (Architecture §9/§10). Populated by process_experience_full
+    // (live bus-event path) and advanced by run_maintenance (scheduled).
+    learning_working_memory: Arc<LearningWorkingMemory>,
 }
 
 impl LearningCoordinator {
@@ -114,6 +123,9 @@ impl LearningCoordinator {
             bus,
             database: None,
             skill_registry: None,
+            learning_working_memory: Arc::new(LearningWorkingMemory::new(
+                LEARNING_WORKING_MEMORY_MAX_ITEMS,
+            )),
         }
     }
 
@@ -154,6 +166,22 @@ impl LearningCoordinator {
 
     /// Process an experience through the full learning pipeline (extended version)
     pub async fn process_experience_full(&self, experience: &Experience) -> Result<LearningResult> {
+        // Track the experience as active learning context in the learning
+        // working memory (state machine: Active -> Repeated/Confirmed/...).
+        // Keyed by experience id, so re-processing the same experience updates
+        // the existing item instead of duplicating it.
+        if let Err(e) = self
+            .learning_working_memory
+            .store(
+                experience.id.to_string(),
+                experience.title.clone(),
+                MemoryItemType::Belief,
+                experience.confidence,
+            )
+            .await
+        {
+            tracing::warn!("Learning working memory store failed: {}", e);
+        }
         let methods = EntryMethods {
             config: &self.config,
             hypothesis_engine: &self.hypothesis_engine,
@@ -186,6 +214,18 @@ impl LearningCoordinator {
 
     /// Perform maintenance tasks (called periodically)
     pub async fn run_maintenance(&self) -> Result<MaintenanceStats> {
+        // Advance the learning working memory state machine (Architecture
+        // §9/§10): TTL-expired items transition and promotion-eligible items
+        // are promoted; report the resulting distribution as a maintenance
+        // diagnostic.
+        let transitioned = self.learning_working_memory.process_all().await;
+        let working_memory_stats = self.learning_working_memory.stats().await;
+        tracing::debug!(
+            "Learning working memory maintenance: {} transitioned, {} total items, {} promotable",
+            transitioned,
+            working_memory_stats.total_items,
+            working_memory_stats.promotable
+        );
         // Record active-pipeline counts as maintenance diagnostics (Architecture
         // §2.7/§12 observability) so the exploration/reputation introspection
         // accessors stay wired to a real caller rather than dead state.

@@ -1,4 +1,12 @@
 //! Knowledge extraction pipeline - Per Architecture §20.4 "Graph extraction pipeline"
+//!
+//! The spec pipeline (spec "Graph extraction pipeline"): new information ->
+//! entity detection -> relationship extraction -> confidence evaluation ->
+//! graph update -> knowledge integration. The graph update stage persists the
+//! adjusted entities and relationships into the memory graph tables via
+//! [`crate::memory::graph`]; callers that hold no SQLite connection (such as
+//! the research promotion gate) pass `None` to [`run_extraction`] and receive
+//! the extracted data for in-memory knowledge integration instead.
 
 use serde::{Deserialize, Serialize};
 
@@ -39,20 +47,29 @@ pub struct DetectedRelationship {
     pub trigger_text: String,
 }
 
+/// Criteria for evaluating extraction confidence.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EvaluationCriteria {
+    /// Trustworthiness of the source (0.0 - 1.0).
+    pub source_trustworthiness: f32,
+    /// Clarity of the text (0.0 - 1.0).
+    pub text_clarity: f32,
+    /// Number of entities detected.
+    pub entity_count: u32,
+}
+
 /// Extract relationships from detected entities and text.
+///
+/// A relationship is emitted for each entity pair when the source text
+/// contains a linking verb ("uses"/"is"). The pair text is preserved as
+/// trigger text so the graph stays explainable (spec: "Knowledge graphs
+/// remain explainable by preserving relationship metadata").
 pub fn extract_relationships(entities: &[DetectedEntity], text: &str) -> Vec<DetectedRelationship> {
     let mut relationships = Vec::new();
-    // Simple pattern matching for "X uses Y" or "X is Y"
-    for (i, entity_a) in entities.iter().enumerate() {
-        for entity_b in entities.iter().skip(i + 1) {
-            let combined = format!("{} {}", entity_a.text, entity_b.text);
-            // Actively use `combined` to satisfy hygiene rules: include it in
-            // the relationship trigger text so the variable is meaningfully used.
-            let trigger_text = format!(
-                "{} uses/is {} (combined: {})",
-                entity_a.text, entity_b.text, combined
-            );
+    for (index, entity_a) in entities.iter().enumerate() {
+        for entity_b in entities.iter().skip(index + 1) {
             if text.contains("uses") || text.contains("is") {
+                let trigger_text = format!("{} uses/is {}", entity_a.text, entity_b.text);
                 relationships.push(DetectedRelationship {
                     source_id: entity_a.text.clone(),
                     target_id: entity_b.text.clone(),
@@ -64,17 +81,6 @@ pub fn extract_relationships(entities: &[DetectedEntity], text: &str) -> Vec<Det
         }
     }
     relationships
-}
-
-/// Criteria for evaluating extraction confidence.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct EvaluationCriteria {
-    /// Trustworthiness of the source (0.0 - 1.0).
-    pub source_trustworthiness: f32,
-    /// Clarity of the text (0.0 - 1.0).
-    pub text_clarity: f32,
-    /// Number of entities detected.
-    pub entity_count: u32,
 }
 
 /// Evaluate confidence for extracted entities and relationships.
@@ -92,6 +98,11 @@ pub fn evaluate_confidence(
 }
 
 /// Apply extractions to the database.
+///
+/// Writes each detected entity as a memory graph node and each detected
+/// relationship as a memory graph edge. Live caller: [`run_extraction`] when
+/// the caller supplies a SQLite connection (the graph update stage of the
+/// spec pipeline).
 pub fn apply_extractions(
     conn: &rusqlite::Connection,
     entities: &[DetectedEntity],
@@ -122,41 +133,40 @@ pub fn apply_extractions(
 }
 
 /// Run the full extraction pipeline.
+///
+/// Pipeline stages (spec "Graph extraction pipeline"): entity detection,
+/// relationship extraction, confidence evaluation, threshold adjustment, and
+/// an optional graph update. When `conn` is `Some`, the adjusted entities and
+/// relationships are persisted to the memory graph tables; when `None`, the
+/// pipeline returns the extracted data for in-memory knowledge integration.
+///
+/// Live caller: [`crate::knowledge::promote_research_findings`] (the research
+/// promotion gate), which passes `None` because the gate holds no connection.
 pub fn run_extraction(
-    conn: &rusqlite::Connection,
+    conn: Option<&rusqlite::Connection>,
     text: &str,
     source: &str,
-) -> Result<(Vec<DetectedEntity>, Vec<DetectedRelationship>), std::io::Error> {
+) -> Result<(Vec<DetectedEntity>, Vec<DetectedRelationship>), rusqlite::Error> {
     let input = ExtractionInput {
         text: text.to_string(),
         source: source.to_string(),
     };
-    let entities = detect_entities(&input);
-    let relationships = extract_relationships(&entities, text);
+    let mut entities = detect_entities(&input);
+    let mut relationships = extract_relationships(&entities, text);
     let criteria = EvaluationCriteria {
         source_trustworthiness: 0.8,
         text_clarity: 0.9,
         entity_count: entities.len() as u32,
     };
     let confidence = evaluate_confidence(&entities, &relationships, &criteria);
-    // Actively use `confidence`: apply it to adjust entity/relationship thresholds.
-    let threshold = confidence * 0.5 + 0.15; // Derive threshold from confidence
-    let mut adjusted_entities = entities.clone();
-    let mut adjusted_relationships = relationships.clone();
-    adjust_confidence(
-        &mut adjusted_entities,
-        &mut adjusted_relationships,
-        threshold,
-    );
-    // Actively use `conn`: apply the extractions to the database.
-    // This preserves the architecture contract (no deleted code) and
-    // ensures the connection parameter is meaningfully utilized.
-    let apply_result = apply_extractions(conn, &adjusted_entities, &adjusted_relationships);
-    // The connection (`conn`) and the apply result are actively used.
-    if let Ok(count) = apply_result {
-        tracing::debug!(extraction_count = count, "Extractions applied to database");
+    // Derive the retention threshold from the evaluated confidence so a
+    // low-trust source keeps fewer entities than a trusted one.
+    let threshold = confidence * 0.5 + 0.15;
+    adjust_confidence(&mut entities, &mut relationships, threshold);
+    if let Some(connection) = conn {
+        apply_extractions(connection, &entities, &relationships)?;
     }
-    Ok((adjusted_entities, adjusted_relationships))
+    Ok((entities, relationships))
 }
 
 /// Adjust confidence by filtering entries below a threshold.
@@ -170,21 +180,44 @@ pub fn adjust_confidence(
 }
 
 /// Detect entities using simple capitalized-noun matching.
+///
+/// Scans for maximal runs of ASCII letters that start with an uppercase
+/// letter (the "capitalized noun" heuristic of the spec's entity detection
+/// stage). The `regex` crate is not a workspace dependency, so the scan is
+/// implemented with pure string processing instead of a compiled pattern.
 pub fn detect_entities(input: &ExtractionInput) -> Vec<DetectedEntity> {
-    use regex::Regex;
-    let re = match Regex::new(r"\b[A-Z][a-zA-Z]+\b") {
-        Ok(re) => re,
-        Err(_) => return Vec::new(),
-    };
     let mut entities = Vec::new();
-    for (pos, mat) in re.find_iter(&input.text).enumerate() {
+    let mut run = String::new();
+    let mut position = 0usize;
+    for ch in input.text.chars() {
+        if ch.is_ascii_alphabetic() {
+            run.push(ch);
+        } else if !run.is_empty() {
+            if is_entity_run(&run) {
+                entities.push(DetectedEntity {
+                    text: run.clone(),
+                    entity_type: "concept".to_string(),
+                    confidence: 0.7,
+                    position,
+                });
+                position += 1;
+            }
+            run.clear();
+        }
+    }
+    if !run.is_empty() && is_entity_run(&run) {
         entities.push(DetectedEntity {
-            text: mat.as_str().to_string(),
+            text: run,
             entity_type: "concept".to_string(),
             confidence: 0.7,
-            position: pos,
+            position,
         });
     }
     entities
 }
 
+/// A letter run is an entity candidate when it is at least two characters
+/// long and starts with an uppercase letter.
+fn is_entity_run(run: &str) -> bool {
+    run.chars().count() >= 2 && run.chars().next().is_some_and(|ch| ch.is_ascii_uppercase())
+}

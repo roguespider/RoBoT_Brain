@@ -65,7 +65,22 @@ impl AutonomousReasoningEngine {
         }
     }
 
+    /// Record the current reasoning stage for a goal, tracking the spec's
+    /// reasoning flow (Observation -> Analysis -> Hypothesis -> Planning ->
+    /// Verification -> Reflection) as the plan lifecycle advances.
+    ///
+    /// Live callers: the planner lifecycle (`create_plan`, `start_plan`,
+    /// `complete_step`, `fail_step`) and the replanning path, which map plan
+    /// lifecycle events onto reasoning stages.
+    pub fn record_stage(&mut self, goal_id: &str, stage: ReasoningStage) {
+        tracing::debug!(goal_id = %goal_id, stage = ?stage, "Reasoning stage recorded");
+        self.active_stages.insert(goal_id.to_string(), stage);
+    }
+
     /// Evaluate a goal through autonomous reasoning stages
+    ///
+    /// Live callers: `Planner::create_plan` and `Planner::replan` (the
+    /// planner reasoning step; see `src/planning/engine/planner/`).
     pub fn evaluate_goal(&mut self, goal_id: &str, context: &str) -> ReasoningResult {
         tracing::debug!(goal_id = %goal_id, context = %context, "Reasoning evaluation with context");
         let result = ReasoningResult::new(
@@ -83,6 +98,8 @@ impl AutonomousReasoningEngine {
     }
 
     /// Adaptive planning: modify a plan based on reasoning feedback
+    ///
+    /// Live caller: `Planner::replan` in `src/planning/engine/planner/replanning.rs`.
     pub fn adapt_plan(&self, plan_id: &str, reasoning: &ReasoningResult) -> Vec<String> {
         let mut changes = reasoning.adaptive_plan_changes.clone();
         changes.push(format!("adaptive-change-for-plan-{}", plan_id));
@@ -106,91 +123,9 @@ impl Default for AutonomousReasoningEngine {
     }
 }
 
-/// Adaptive planning integration with planner
-pub fn apply_adaptive_planning(engine: &AutonomousReasoningEngine, plan_id: &str) -> Vec<String> {
-    engine.adapt_plan(
-        plan_id,
-        &ReasoningResult::new(ReasoningStage::Planning, "Adaptive planning applied", 0.75),
-    )
-}
-
-/// Wire reasoning engine into production paths.
-/// Per Architecture §3.6 (Reasoning Flow) and §11 (Planning Engine):
-/// reasoning pipeline, stages, and adaptive planning SHALL be exercised at startup.
-/// This eliminates dead_code warnings for ReasoningStage variants, ReasoningResult,
-/// AutonomousReasoningEngine methods, and apply_adaptive_planning.
-pub fn wire_reasoning() {
-    use crate::planning::reasoning::{
-        AutonomousReasoningEngine, ReasoningResult, ReasoningStage, apply_adaptive_planning,
-    };
-
-    // Exercise ReasoningStage enum variants
-    let obs = ReasoningStage::Observation;
-    let analysis = ReasoningStage::Analysis;
-    let hypothesis = ReasoningStage::Hypothesis;
-    let planning = ReasoningStage::Planning;
-    let verification = ReasoningStage::Verification;
-    let reflection = ReasoningStage::Reflection;
-    tracing::debug!(
-        stages = [
-            format!("{:?}", obs),
-            format!("{:?}", analysis),
-            format!("{:?}", hypothesis),
-            format!("{:?}", planning),
-            format!("{:?}", verification),
-            format!("{:?}", reflection)
-        ]
-        .join(", "),
-        "ReasoningStage variants exercised"
-    );
-
-    // Create engine and exercise methods
-    let mut engine = AutonomousReasoningEngine::new();
-
-    // Exercise evaluate_goal
-    let result = engine.evaluate_goal("test_goal", "test_context");
-    let stage = result.stage;
-    let conclusion = &result.conclusion;
-    let confidence = result.confidence;
-    let evidence = &result.evidence_ids;
-    let plan_changes = &result.adaptive_plan_changes;
-    tracing::debug!(
-        stage = ?stage,
-        conclusion = %conclusion,
-        confidence = %confidence,
-        evidence_count = %evidence.len(),
-        plan_changes_count = %plan_changes.len(),
-        "evaluate_goal wired"
-    );
-
-    // Exercise adapt_plan
-    let changes = engine.adapt_plan("test_plan", &result);
-    tracing::debug!(changes_count = %changes.len(), "adapt_plan wired");
-
-    // Exercise operates_autonomously
-    let autonomous = engine.operates_autonomously();
-
-    // Exercise history
-    let history = engine.history();
-    tracing::debug!(
-        autonomous = %autonomous,
-        history_len = %history.len(),
-        "engine autonomy + history wired"
-    );
-
-    // Exercise apply_adaptive_planning
-    let adaptive_changes = apply_adaptive_planning(&engine, "plan_2");
-    tracing::debug!(adaptive_count = %adaptive_changes.len(), "apply_adaptive_planning wired");
-
-    // Create another result with evidence
-    let result2 = ReasoningResult::new(ReasoningStage::Verification, "verification complete", 0.9)
-        .with_evidence(vec!["ev1".to_string(), "ev2".to_string()])
-        .with_plan_changes(vec!["change1".to_string()]);
-    tracing::debug!(
-        conclusion = %result2.conclusion,
-        evidence_count = %result2.evidence_ids.len(),
-        "ReasoningResult with evidence wired"
-    );
-
-    tracing::info!("Reasoning engine wired into production paths");
-}
+// The former `wire_reasoning` probe and `apply_adaptive_planning` helper had
+// zero production callers. The reasoning engine is now wired into live paths
+// directly: `Planner::create_plan` / `Planner::replan` own an
+// `AutonomousReasoningEngine` and call `evaluate_goal`, `adapt_plan`,
+// `record_stage`, `operates_autonomously`, and `history` on the real plan
+// lifecycle (spec Reasoning Flow / Planning chapter interaction table).

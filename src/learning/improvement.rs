@@ -17,8 +17,12 @@ pub struct SkillImprovement {
     pub delta: f32,
 }
 
-/// Active reference to improvement contracts.
-/// Compute improvement for a skill metric.
+/// Compute the improvement of a skill metric between two measurements.
+///
+/// Pure computation: returns the old value, the new value, and their delta.
+///
+/// Live caller: the autonomous skill refinement block of the CoObOpLoop
+/// cognitive cycle (`src/scheduler/cooboploop/loop_runner_engine/cognitive_cycle/orchestration.rs`).
 pub fn compute_improvement(skill_id: &str, metric: &str, old: f32, new: f32) -> SkillImprovement {
     SkillImprovement {
         skill_id: skill_id.to_string(),
@@ -27,11 +31,4 @@ pub fn compute_improvement(skill_id: &str, metric: &str, old: f32, new: f32) -> 
         new_value: new,
         delta: new - old,
     }
-}
-
-lazy_static::lazy_static! {
-    /// Active contract reference per Architecture Section 10.5 hygiene rules.
-    static ref IMPROVEMENT_CONTRACT_REF: SkillImprovement = {
-        compute_improvement("ref-skill", "ref-metric", 0.0, 1.0)
-    };
 }

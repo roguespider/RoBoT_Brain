@@ -99,10 +99,16 @@ pub async fn get_hypothesis_by_id(
             related_memories: serde_json::from_str(&related_memories_str).unwrap_or_default(),
             created_at: chrono::DateTime::parse_from_rfc3339(&created_at_str)
                 .map(|dt| dt.with_timezone(&chrono::Utc))
-                .unwrap_or_else(|_| chrono::Utc::now()),
+                .unwrap_or_else(|e| {
+                    tracing::debug!("RFC3339 timestamp parse failed; using current time: {e}");
+                    chrono::Utc::now()
+                }),
             updated_at: chrono::DateTime::parse_from_rfc3339(&updated_at_str)
                 .map(|dt| dt.with_timezone(&chrono::Utc))
-                .unwrap_or_else(|_| chrono::Utc::now()),
+                .unwrap_or_else(|e| {
+                    tracing::debug!("RFC3339 timestamp parse failed; using current time: {e}");
+                    chrono::Utc::now()
+                }),
         })
     });
 
@@ -187,7 +193,10 @@ pub async fn get_evidence_for_hypothesis(
             experience_id: experience_id.and_then(|s| Uuid::parse_str(&s).ok()),
             created_at: chrono::DateTime::parse_from_rfc3339(&created_at_str)
                 .map(|dt| dt.with_timezone(&chrono::Utc))
-                .unwrap_or_else(|_| chrono::Utc::now()),
+                .unwrap_or_else(|e| {
+                    tracing::debug!("RFC3339 timestamp parse failed; using current time: {e}");
+                    chrono::Utc::now()
+                }),
         })
     })?;
 
@@ -229,7 +238,10 @@ pub async fn get_evidence_by_id(
             experience_id: experience_id.and_then(|s| Uuid::parse_str(&s).ok()),
             created_at: chrono::DateTime::parse_from_rfc3339(&created_at_str)
                 .map(|dt| dt.with_timezone(&chrono::Utc))
-                .unwrap_or_else(|_| chrono::Utc::now()),
+                .unwrap_or_else(|e| {
+                    tracing::debug!("RFC3339 timestamp parse failed; using current time: {e}");
+                    chrono::Utc::now()
+                }),
         })
     });
 
@@ -289,7 +301,12 @@ pub async fn list_evidence(
                     experience_id: experience_id.and_then(|s| Uuid::parse_str(&s).ok()),
                     created_at: chrono::DateTime::parse_from_rfc3339(&created_at_str)
                         .map(|dt| dt.with_timezone(&chrono::Utc))
-                        .unwrap_or_else(|_| chrono::Utc::now()),
+                        .unwrap_or_else(|e| {
+                            tracing::debug!(
+                                "RFC3339 timestamp parse failed; using current time: {e}"
+                            );
+                            chrono::Utc::now()
+                        }),
                 })
             })?;
             for e in iter {
@@ -318,7 +335,12 @@ pub async fn list_evidence(
                     experience_id: experience_id.and_then(|s| Uuid::parse_str(&s).ok()),
                     created_at: chrono::DateTime::parse_from_rfc3339(&created_at_str)
                         .map(|dt| dt.with_timezone(&chrono::Utc))
-                        .unwrap_or_else(|_| chrono::Utc::now()),
+                        .unwrap_or_else(|e| {
+                            tracing::debug!(
+                                "RFC3339 timestamp parse failed; using current time: {e}"
+                            );
+                            chrono::Utc::now()
+                        }),
                 })
             })?;
             for e in iter {
@@ -347,7 +369,12 @@ pub async fn list_evidence(
                     experience_id: experience_id.and_then(|s| Uuid::parse_str(&s).ok()),
                     created_at: chrono::DateTime::parse_from_rfc3339(&created_at_str)
                         .map(|dt| dt.with_timezone(&chrono::Utc))
-                        .unwrap_or_else(|_| chrono::Utc::now()),
+                        .unwrap_or_else(|e| {
+                            tracing::debug!(
+                                "RFC3339 timestamp parse failed; using current time: {e}"
+                            );
+                            chrono::Utc::now()
+                        }),
                 })
             })?;
             for e in iter {
@@ -376,7 +403,12 @@ pub async fn list_evidence(
                     experience_id: experience_id.and_then(|s| Uuid::parse_str(&s).ok()),
                     created_at: chrono::DateTime::parse_from_rfc3339(&created_at_str)
                         .map(|dt| dt.with_timezone(&chrono::Utc))
-                        .unwrap_or_else(|_| chrono::Utc::now()),
+                        .unwrap_or_else(|e| {
+                            tracing::debug!(
+                                "RFC3339 timestamp parse failed; using current time: {e}"
+                            );
+                            chrono::Utc::now()
+                        }),
                 })
             })?;
             for e in iter {
@@ -447,7 +479,10 @@ pub async fn get_knowledge(
                 active: active != 0,
                 created_at: chrono::DateTime::parse_from_rfc3339(&created_at_str)
                     .map(|dt| dt.with_timezone(&chrono::Utc))
-                    .unwrap_or_else(|_| chrono::Utc::now()),
+                    .unwrap_or_else(|e| {
+                        tracing::debug!("RFC3339 timestamp parse failed; using current time: {e}");
+                        chrono::Utc::now()
+                    }),
             })
         })?;
         for k in iter {
@@ -475,7 +510,10 @@ pub async fn get_knowledge(
                 active: active != 0,
                 created_at: chrono::DateTime::parse_from_rfc3339(&created_at_str)
                     .map(|dt| dt.with_timezone(&chrono::Utc))
-                    .unwrap_or_else(|_| chrono::Utc::now()),
+                    .unwrap_or_else(|e| {
+                        tracing::debug!("RFC3339 timestamp parse failed; using current time: {e}");
+                        chrono::Utc::now()
+                    }),
             })
         })?;
         for k in iter {

@@ -11,19 +11,30 @@
 pub mod engine;
 pub mod policy;
 pub mod reasoning;
+pub mod state;
 
 pub use engine::Planner;
 pub use engine::types::PlanStep;
 pub use policy::PolicyEngine;
+pub use state::{PlanCheckpoint, PlanningState};
 
-/// A planning goal with validation rules
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A planning goal with validation rules.
+///
+/// Field set follows the spec Goal model (Planning chapter): id, priority,
+/// description, deadline, confidence, status. `confidence` and `status` are
+/// maintained by the plan lifecycle (create/start/complete/fail/cancel) and
+/// persisted inside [`PlanningState::active_goals`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Goal {
     pub id: String,
     pub description: String,
     pub priority: u8,
     pub deadline: Option<i64>,
     pub completed: bool,
+    /// Confidence in achieving this goal (spec Goal model: confidence).
+    pub confidence: f32,
+    /// Lifecycle status label (spec Goal model: status).
+    pub status: String,
 }
 
 impl Goal {
@@ -34,6 +45,8 @@ impl Goal {
             priority: 5,
             deadline: None,
             completed: false,
+            confidence: 0.5,
+            status: "pending".to_string(),
         }
     }
 

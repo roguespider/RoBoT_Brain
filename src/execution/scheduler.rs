@@ -176,6 +176,11 @@ impl ExecutionScheduler {
     }
 
     /// Initialize tracked jobs from the execution graph.
+    ///
+    /// Non-destructive: existing job entries are kept, so repeated calls
+    /// (e.g. `run_until_complete` re-entry for resumable execution) do not
+    /// reset in-flight state. Newly initialized jobs recover any durable
+    /// checkpoint via [`load_checkpoint`] (Architecture Chapter 12.24).
     pub fn initialize_jobs(&mut self) {
         let now = chrono::Utc::now().timestamp_millis();
         for (id, node) in &self.graph.nodes {
@@ -184,6 +189,13 @@ impl ExecutionScheduler {
                 node_type = %std::any::type_name_of_val(node),
                 "Initializing job for node"
             );
+            if self.jobs.contains_key(id) {
+                continue;
+            }
+            let restored_checkpoint = load_checkpoint(
+                self.database.as_ref().map(|arc| arc.as_ref()),
+                &format!("job-{}", id),
+            );
             let job = TrackedJob {
                 job_id: format!("job-{}", id),
                 node_id: id.clone(),
@@ -191,11 +203,46 @@ impl ExecutionScheduler {
                 started_at_ms: now,
                 elapsed_ms: 0,
                 resources: JobResources::default(),
-                checkpoint: None,
+                checkpoint: restored_checkpoint.as_ref().map(|checkpoint| {
+                    serde_json::to_value(checkpoint).unwrap_or(serde_json::Value::Null)
+                }),
                 timeout_ms: 30_000,
             };
+            if restored_checkpoint.is_some() {
+                tracing::info!(
+                    job_id = %format!("job-{}", id),
+                    "Job initialized with durable checkpoint recovered from database"
+                );
+            }
             self.jobs.insert(id.to_string(), job);
         }
+    }
+
+    /// Sync the execution graph from the objective queue's goals: one node per
+    /// goal, edges from `AgentGoal.dependencies`. This makes bootstrap
+    /// scheduling non-inert — the scheduler's graph mirrors the real
+    /// dependency structure of the persistent objective queue (spec
+    /// PlanningState.task_graph "shared with the Execution Engine").
+    ///
+    /// Goals in a terminal state get their node completed so dependents are
+    /// not held back by finished work. Returns the total node count.
+    ///
+    /// Live caller: `crate::deployment::run_bootstrap` ExecutionInit step.
+    pub fn sync_graph_from_goals(
+        &mut self,
+        goals: &std::collections::HashMap<String, crate::scheduler::cooboploop::queue::AgentGoal>,
+    ) -> usize {
+        for (id, goal) in goals {
+            let mut node = crate::execution::graph::ActionGraphNode::new(id, &goal.title);
+            for dependency in &goal.dependencies {
+                node.add_dependency(dependency);
+            }
+            if goal.status.is_terminal() {
+                node.complete();
+            }
+            self.graph.add_node(node);
+        }
+        self.graph.nodes.len()
     }
 
     /// Get nodes that are ready to execute (all dependencies satisfied).
@@ -237,6 +284,16 @@ impl ExecutionScheduler {
     pub fn execute_job(&mut self, job_id: &str) -> Option<ExecutedJob> {
         let job = self.jobs.get_mut(job_id)?;
         job.state = JobState::Running;
+
+        // A job resumed from a durable checkpoint reports its recovery point
+        // (checkpoint data was restored by initialize_jobs via load_checkpoint).
+        if let Some(checkpoint) = job.checkpoint.as_ref() {
+            tracing::info!(
+                job_id = %job_id,
+                step_index = checkpoint["step_index"].as_i64().unwrap_or_default(),
+                "Job executing with recovered checkpoint data"
+            );
+        }
 
         // Check idempotency for repeated executions (Architecture Chapter 12.30)
         let idempotency_key = IdempotencyKey::ParameterBased(job.node_id.clone());
@@ -335,7 +392,25 @@ impl ExecutionScheduler {
             }
 
             if to_run.is_empty() {
-                // No ready jobs but not all completed — possible deadlock
+                // No ready jobs but not all completed — execution cannot
+                // proceed (unresolvable dependencies). Checkpoint the
+                // unfinished jobs so their state is durable for resumption
+                // (Architecture Chapter 12.24: checkpoints SHALL be durable).
+                let unfinished: Vec<String> = self
+                    .jobs
+                    .iter()
+                    .filter(|(_, job)| job.state == JobState::Pending)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for job_id in &unfinished {
+                    self.checkpoint_job(job_id, 0, Vec::new());
+                }
+                if !unfinished.is_empty() {
+                    tracing::warn!(
+                        checkpointed_jobs = unfinished.len(),
+                        "Execution loop cannot proceed; unfinished jobs checkpointed for resumption"
+                    );
+                }
                 break;
             }
 

@@ -1,55 +1,21 @@
 // src/learning/pipeline.rs
 
-//! Learning Pipeline - Per Architecture §9
+//! Learning Pipeline - Per Architecture §9 / §3.4 Request Lifecycle
 //!
-//! The learning pipeline transforms raw input into learned knowledge through multiple stages:
-//! Input → Observation → Memory → Experience → Knowledge → Planning → Decision → Action → Reflection
+//! The learning pipeline transforms raw input into learned knowledge through
+//! the canonical [`LifecycleStep`] stages (Architecture Chapter 3.4):
+//! Observation → ContextConstruction → MemoryRetrieval →
+//! ExperienceRetrieval → Planning → Reasoning → SkillSelection →
+//! Execution → Reflection → Learning
 //!
 //! This module orchestrates the flow of information through these stages.
+//! The stage enum is the single canonical [`crate::execution::pipeline::LifecycleStep`];
+//! the former duplicate stage enum was consolidated into it.
 
+use crate::execution::pipeline::LifecycleStep;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-
-/// Pipeline stage types
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
-pub enum PipelineStage {
-    /// Raw input received
-    Input,
-    /// Observation detected and classified
-    Observation,
-    /// Stored in memory
-    Memory,
-    /// Created as experience
-    Experience,
-    /// Processed into knowledge
-    Knowledge,
-    /// Used for planning
-    Planning,
-    /// Decision made
-    Decision,
-    /// Action taken
-    Action,
-    /// Reflected upon
-    Reflection,
-}
-
-impl std::fmt::Display for PipelineStage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            PipelineStage::Input => "Input",
-            PipelineStage::Observation => "Observation",
-            PipelineStage::Memory => "Memory",
-            PipelineStage::Experience => "Experience",
-            PipelineStage::Knowledge => "Knowledge",
-            PipelineStage::Planning => "Planning",
-            PipelineStage::Decision => "Decision",
-            PipelineStage::Action => "Action",
-            PipelineStage::Reflection => "Reflection",
-        };
-        write!(f, "{}", s)
-    }
-}
 
 /// A record of an item passing through the learning pipeline
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,10 +27,10 @@ pub struct PipelineRecord {
     pub source_id: Uuid,
 
     /// Current stage in the pipeline
-    pub current_stage: PipelineStage,
+    pub current_stage: LifecycleStep,
 
     /// Stages that have been completed
-    pub completed_stages: Vec<PipelineStage>,
+    pub completed_stages: Vec<LifecycleStep>,
 
     /// When the pipeline started
     pub started_at: DateTime<Utc>,
@@ -79,7 +45,7 @@ pub struct PipelineRecord {
 /// Data captured at each stage
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StageData {
-    pub stage: PipelineStage,
+    pub stage: LifecycleStep,
     pub timestamp: DateTime<Utc>,
     pub summary: String,
     pub confidence: Option<f32>,
@@ -111,12 +77,12 @@ impl LearningPipeline {
         let record = PipelineRecord {
             id,
             source_id,
-            current_stage: PipelineStage::Input,
+            current_stage: LifecycleStep::Observation,
             completed_stages: Vec::new(),
             started_at: now,
             stage_entered_at: now,
             stage_data: vec![StageData {
-                stage: PipelineStage::Input,
+                stage: LifecycleStep::Observation,
                 timestamp: now,
                 summary: summary.to_string(),
                 confidence: None,
@@ -149,7 +115,7 @@ impl LearningPipeline {
     pub fn advance_stage(
         &mut self,
         record_id: &Uuid,
-        stage: PipelineStage,
+        stage: LifecycleStep,
         summary: &str,
         confidence: Option<f32>,
     ) -> bool {
@@ -181,7 +147,7 @@ impl LearningPipeline {
     }
 
     /// Get all records in a specific stage
-    pub fn get_by_stage(&self, stage: PipelineStage) -> Vec<&PipelineRecord> {
+    pub fn get_by_stage(&self, stage: LifecycleStep) -> Vec<&PipelineRecord> {
         self.records
             .values()
             .filter(|r| r.current_stage == stage)
@@ -212,7 +178,7 @@ impl LearningPipeline {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PipelineStats {
     pub total_records: usize,
-    pub stage_counts: std::collections::HashMap<PipelineStage, usize>,
+    pub stage_counts: std::collections::HashMap<LifecycleStep, usize>,
 }
 
 impl Default for LearningPipeline {

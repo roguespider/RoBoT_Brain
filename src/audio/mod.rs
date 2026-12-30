@@ -3,6 +3,39 @@
 //! Provides audio processing types and interfaces for speech-to-text,
 //! text-to-speech, and audio streaming. Audio model execution delegates
 //! to the AI Runtime when the `audio` feature is enabled.
+//!
+//! Architecture: audio/ → Audio Validation → Audio Decoder → Whisper (Candle) → Transcript
+//!
+//! Sub-modules:
+//! - `input`     : Audio capture from microphone/input devices
+//! - `output`    : Audio playback to speakers/output devices
+//! - `decoder`   : Decode common formats (WAV, MP3, FLAC, OGG, OPUS, M4A, AAC)
+//! - `encoder`   : Encode raw samples to common formats
+//! - `preprocessing` : Noise reduction, normalization, VAD, resampling
+//! - `speech_to_text`  : Audio → preprocessing → Whisper → transcript
+//! - `text_to_speech`  : Text → TTS model → audio output
+//! - `streaming` : Real-time audio streaming for live I/O
+//! - `formats`   : Extended format support, sample rate conversion
+
+mod decoder;
+mod encoder;
+mod formats;
+mod input;
+mod output;
+mod preprocessing;
+mod speech_to_text;
+mod streaming;
+mod text_to_speech;
+
+pub use decoder::*;
+pub use encoder::*;
+pub use formats::*;
+pub use input::*;
+pub use output::*;
+pub use preprocessing::*;
+pub use speech_to_text::*;
+pub use streaming::*;
+pub use text_to_speech::*;
 
 /// Audio sample format.
 #[derive(Debug, Clone, PartialEq, Eq)]

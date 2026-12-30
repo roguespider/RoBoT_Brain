@@ -47,6 +47,8 @@ impl Planner {
             .write()
             .await
             .insert(plan.id.clone(), plan);
+        // Keep the persisted PlanningState in sync with the seeded plan.
+        self.refresh_planning_state().await;
         tracing::info!("Planner seeded with default maintenance plan");
         Ok(())
     }

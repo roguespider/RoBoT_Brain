@@ -9,6 +9,7 @@ pub mod validation;
 
 use full::{ActorCapabilities, Capability};
 
+use crate::common::principles::alignment::{ArchitectureRisk, action_risk_class};
 pub use audit::{AuditEvent, AuditLog};
 pub use capabilities::CapabilityRegistry;
 pub use identity::{Identity, IdentitySystem};
@@ -55,37 +56,72 @@ pub struct AuditRecord {
 static GLOBAL_CAPS: std::sync::LazyLock<std::sync::RwLock<ActorCapabilities>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(ActorCapabilities::new()));
 
+/// One-shot boot guard for the security layer: the first MCP caller to
+/// initialize boots default capability grants, durable policy seeding, and
+/// durable grant loading (Architecture §25.6/§25.7/§25.22).
+static SECURITY_BOOT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Recover a read guard from a possibly poisoned lock.
+fn read_guard<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    match lock.read() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            tracing::warn!("Security lock read was poisoned, recovering inner value");
+            poisoned.into_inner()
+        }
+    }
+}
+
+/// Recover a write guard from a possibly poisoned lock.
+fn write_guard<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    match lock.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            tracing::warn!("Security lock write was poisoned, recovering inner value");
+            poisoned.into_inner()
+        }
+    }
+}
+
 /// Initialize the global capability store with default capabilities per
 /// Architecture §25.7 (Capability-Based Security). System actors receive
 /// full capabilities; AI actors receive only what is explicitly granted.
 pub fn init_global_capabilities() {
-    let mut caps = match GLOBAL_CAPS.write() {
-        Ok(guard) => guard,
-        Err(poisoned) => {
-            tracing::warn!("Global capability write lock was poisoned, recovering inner value");
-            poisoned.into_inner()
+    {
+        let mut caps = match GLOBAL_CAPS.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                tracing::warn!("Global capability write lock was poisoned, recovering inner value");
+                poisoned.into_inner()
+            }
+        };
+        // System actor gets all capabilities by default (Architecture §25.6)
+        for cap in [
+            Capability::ReadMemory,
+            Capability::WriteMemory,
+            Capability::ExecuteTool,
+            Capability::ModifyKnowledge,
+            Capability::ExecutePlan,
+            Capability::AccessAudit,
+            Capability::ModifySecurity,
+        ] {
+            caps.grant("system", cap);
         }
-    };
-    // System actor gets all capabilities by default (Architecture §25.6)
-    for cap in [
-        Capability::ReadMemory,
-        Capability::WriteMemory,
-        Capability::ExecuteTool,
-        Capability::ModifyKnowledge,
-        Capability::ExecutePlan,
-        Capability::AccessAudit,
-        Capability::ModifySecurity,
-    ] {
-        caps.grant("system", cap);
+        // Local AI gets tool execution and read memory
+        caps.grant("local_ai", Capability::ExecuteTool);
+        caps.grant("local_ai", Capability::ReadMemory);
     }
-    // Local AI gets tool execution and read memory
-    caps.grant("local_ai", Capability::ExecuteTool);
-    caps.grant("local_ai", Capability::ReadMemory);
+    // The guard above is block-scoped so the write lock is released before
+    // load_capability_grants_from_db runs: that function acquires the same
+    // GLOBAL_CAPS write lock and std::sync::RwLock is not reentrant, so
+    // holding it across the call would self-deadlock the startup thread.
     tracing::info!("Global capability store initialized with default grants");
     // Load existing capability grants from database (Architecture §25.6)
     if let Err(e) = load_capability_grants_from_db() {
         tracing::warn!(error = %e, "Failed to load capability grants from database");
     }
+    // Seed the durable security policy set (Architecture §25.22)
+    seed_default_security_policies();
 }
 
 /// Return a reference to the global capability store for callers that need it.
@@ -274,6 +310,219 @@ pub fn load_capability_grants_from_db() -> Result<(), String> {
         }
         Err(e) => Err(format!("Database unavailable: {e}")),
     }
+}
+
+/// Grant a capability to an actor across all enforcement stores: the
+/// in-memory global capability store, the durable `capability_grants` table,
+/// and the durable `permissions` table (Architecture §25.6/§25.7).
+///
+/// Live caller: [`register_mcp_caller_identity`] (baseline MCP client grants).
+pub fn grant_actor_capability(actor: &str, capability: &Capability) -> Result<(), String> {
+    {
+        let mut caps = write_guard(&GLOBAL_CAPS);
+        caps.grant(actor, capability.clone());
+    }
+    save_capability_grant_to_db(actor, capability, "global")?;
+    match crate::database::sqlite::SqliteDatabase::initialize() {
+        Ok(db) => match db.connection() {
+            Ok(conn) => {
+                if let Err(e) = crate::database::repositories::upsert_permission(
+                    &conn,
+                    actor,
+                    capability.label(),
+                    true,
+                ) {
+                    tracing::warn!(
+                        actor,
+                        capability = capability.label(),
+                        error = %e,
+                        "Failed to persist permission row"
+                    );
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "Database unavailable for permission row"),
+        },
+        Err(e) => return Err(format!("Database unavailable for permission row: {e}")),
+    }
+    Ok(())
+}
+
+/// Authorize an MCP tool call against the caller identity and the capability
+/// system (Architecture §25.5/§25.6/§25.7/§25.10).
+///
+/// The architecture risk class of the tool (Read/Mutate/Destructive) maps to
+/// the permission action (`read`/`write`/`execute`); every denial is
+/// audit-logged (§25.14). Unauthenticated callers (no identity) are denied.
+///
+/// Live caller: `ToolHandlerCollection::call_tool` (the MCP dispatch gate).
+pub fn authorize_tool_call(actor: &str, tool_name: &str) -> Result<(), String> {
+    if actor.is_empty() {
+        tracing::warn!(
+            tool = tool_name,
+            "Security gate: unauthenticated tool call denied"
+        );
+        return Err(format!(
+            "tool '{}' denied: caller has no identity (MCP initialize required)",
+            tool_name
+        ));
+    }
+    if crate::security::identity::resolve_identity(actor).is_none() {
+        tracing::warn!(
+            actor,
+            tool = tool_name,
+            "Security gate: unregistered actor denied"
+        );
+        return Err(format!(
+            "tool '{}' denied: actor '{}' is not a registered identity",
+            tool_name, actor
+        ));
+    }
+    let action = match action_risk_class(tool_name) {
+        ArchitectureRisk::Read => "read",
+        ArchitectureRisk::Mutate => "write",
+        ArchitectureRisk::Destructive => "execute",
+    };
+    match check_permission(actor, action, tool_name) {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            let reason = format!(
+                "tool '{}' denied: actor '{}' lacks '{}' capability",
+                tool_name, actor, action
+            );
+            audit_denial(actor, action, tool_name, &reason);
+            Err(reason)
+        }
+        Err(e) => {
+            let reason = format!(
+                "tool '{}' denied: permission check failed ({})",
+                tool_name, e
+            );
+            audit_denial(actor, action, tool_name, &reason);
+            Err(reason)
+        }
+    }
+}
+
+/// Audit-log a denied tool call (§25.14). A persistence failure is logged,
+/// never propagated: the denial itself is already the enforcement result.
+fn audit_denial(actor: &str, action: &str, target: &str, reason: &str) {
+    let record = AuditRecord {
+        actor: actor.to_string(),
+        action: format!("tool_denied:{}", action),
+        target: target.to_string(),
+        confidence_change: 0.0,
+        reason: reason.to_string(),
+    };
+    if let Err(e) = log_audit(record) {
+        tracing::warn!(error = %e, "Failed to persist denial audit record");
+    }
+}
+
+/// Seed the default durable security policies (§25.22) into the
+/// `security_policies` table.
+///
+/// Live caller: [`init_global_capabilities`] (security layer boot).
+pub fn seed_default_security_policies() {
+    match crate::database::sqlite::SqliteDatabase::initialize() {
+        Ok(db) => match db.connection() {
+            Ok(conn) => {
+                let policies: [(&str, &str, &str); 3] = [
+                    (
+                        "identity_required",
+                        "MCP callers must present an identity via initialize before tool access",
+                        "enforce",
+                    ),
+                    (
+                        "memory_protection",
+                        "Memory writes require the WriteMemory capability and minimum actor trust",
+                        "enforce",
+                    ),
+                    (
+                        "capability_based_access",
+                        "Every action is authorized by an explicit capability grant",
+                        "enforce",
+                    ),
+                ];
+                for (policy_name, description, enforcement) in policies {
+                    if let Err(e) = crate::database::repositories::upsert_security_policy(
+                        &conn,
+                        policy_name,
+                        description,
+                        enforcement,
+                    ) {
+                        tracing::warn!(
+                            policy = policy_name,
+                            error = %e,
+                            "Failed to seed security policy"
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Database unavailable for security policy seeding");
+            }
+        },
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "SqliteDatabase initialization failed; security policies not seeded"
+            );
+        }
+    }
+}
+
+/// Register the identity of the MCP caller that just sent `initialize`
+/// (Architecture §25.5) and make it the current actor for the dispatch
+/// permission gate (§25.6/§25.7).
+///
+/// Live caller: the RMCP stdio handler's `initialize` branch.
+pub fn register_mcp_caller_identity(client_name: &str) {
+    let actor = if client_name.is_empty() {
+        "mcp_client"
+    } else {
+        client_name
+    };
+    // Boot the security layer exactly once per process: default capability
+    // grants, durable policy seeding, and durable grant loading.
+    SECURITY_BOOT.get_or_init(init_global_capabilities);
+
+    let identity = Identity {
+        id: actor.to_string(),
+        name: actor.to_string(),
+        actor_type: "mcp_client".to_string(),
+    };
+    if let Err(e) = crate::security::identity::register_identity(&identity) {
+        tracing::warn!(
+            actor,
+            error = %e,
+            "Identity persistence failed; in-memory identity remains active"
+        );
+    }
+
+    // Baseline capability set for an initialized MCP client: the tool-use
+    // trio. ReadMemory/ExecuteTool mirror the documented local_ai model;
+    // WriteMemory is required because the MCP protocol exposes memory-write
+    // tools (store_memory and friends) as first-class operations.
+    for capability in [
+        Capability::ReadMemory,
+        Capability::WriteMemory,
+        Capability::ExecuteTool,
+    ] {
+        if let Err(e) = grant_actor_capability(actor, &capability) {
+            tracing::warn!(
+                actor,
+                capability = capability.label(),
+                error = %e,
+                "Capability grant persistence failed"
+            );
+        }
+    }
+
+    // Neutral initial trust (§25.3); the TrustDecay maintenance task applies
+    // §25.18 decay over time.
+    crate::security::trust::seed_actor_trust(actor, crate::security::trust::DEFAULT_ACTOR_TRUST);
+    crate::security::identity::set_current_actor(actor);
+    tracing::info!(actor, "MCP caller identity registered and authorized");
 }
 
 /// Check permission in the database-backed store.

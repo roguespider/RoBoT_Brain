@@ -55,14 +55,22 @@ impl ExperienceRecorder {
 
         // Persist to experience_records for LearningObjectiveSource (§15 / T-COO-15).
         // This table is read by check_repeated_failures to detect failure patterns.
-        let actions_json =
-            serde_json::to_string(&experience.actions).unwrap_or_else(|_| "[]".to_string());
-        let results_json =
-            serde_json::to_string(&experience.results).unwrap_or_else(|_| "[]".to_string());
-        let lessons_json =
-            serde_json::to_string(&experience.lessons_learned).unwrap_or_else(|_| "[]".to_string());
-        let outcome_text = serde_json::to_string(&experience.outcome.kind)
-            .unwrap_or_else(|_| "Unknown".to_string());
+        let actions_json = serde_json::to_string(&experience.actions).unwrap_or_else(|e| {
+            tracing::debug!("failed to serialize experience actions: {e}");
+            "[]".to_string()
+        });
+        let results_json = serde_json::to_string(&experience.results).unwrap_or_else(|e| {
+            tracing::debug!("failed to serialize experience results: {e}");
+            "[]".to_string()
+        });
+        let lessons_json = serde_json::to_string(&experience.lessons_learned).unwrap_or_else(|e| {
+            tracing::debug!("failed to serialize experience lessons: {e}");
+            "[]".to_string()
+        });
+        let outcome_text = serde_json::to_string(&experience.outcome.kind).unwrap_or_else(|e| {
+            tracing::debug!("failed to serialize outcome kind: {e}");
+            "Unknown".to_string()
+        });
         // Canonical lowercase OutcomeKind name for every kind, so readers
         // that filter on this column (check_repeated_failures uses
         // WHERE final_outcome = 'failure') match real rows instead of the
@@ -82,7 +90,10 @@ impl ExperienceRecorder {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             rusqlite::params![
                 experience.title,
-                serde_json::to_string(&experience.experience_type).unwrap_or_else(|_| "unknown".to_string()),
+                serde_json::to_string(&experience.experience_type).unwrap_or_else(|e| {
+                    tracing::debug!("failed to serialize experience type: {e}");
+                    "unknown".to_string()
+                }),
                 outcome_text,
                 experience.confidence,
                 actions_json,

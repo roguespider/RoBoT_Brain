@@ -8,7 +8,10 @@ pub mod maintenance;
 pub mod migrations;
 pub mod models;
 pub mod queries;
+pub mod repositories;
+pub mod schema;
 pub mod sqlite;
+pub mod transactions;
 
 /// Storage layers for the hybrid database model.
 ///
@@ -143,4 +146,3 @@ pub fn restore_database(source: &str, target: &str) -> Result<(), DatabaseError>
     tracing::info!("Database restored from {source} to {target}");
     Ok(())
 }
-

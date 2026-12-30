@@ -31,6 +31,39 @@ impl DeveloperInterfaceToolsHandler {
 
         let cmd = ControlCommand::new(name);
         let summary = format!("Executed command: {}", cmd.name);
+
+        // Persist the command for the developer-interface audit trail (spec
+        // Chapter 28, `developer_commands` table). Best-effort: a persistence
+        // failure is logged and never fails the tool call.
+        let parameters_json = match serde_json::to_string(&cmd.parameters) {
+            Ok(serialized) => serialized,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "parameters serialize failed; using empty object"
+                );
+                "{}".to_string()
+            }
+        };
+        match self.context.database.connection() {
+            Ok(conn) => {
+                if let Err(e) = crate::database::repositories::insert_developer_command(
+                    &conn,
+                    &cmd.name,
+                    Some(&parameters_json),
+                    Some(&summary),
+                ) {
+                    tracing::warn!("Failed to persist developer command: {}", e);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Developer command persistence skipped: database connection failed: {}",
+                    e
+                );
+            }
+        }
+
         Ok(crate::api::bridge::tools::ToolOutput::success(
             serde_json::json!({
                 "id": cmd.id,

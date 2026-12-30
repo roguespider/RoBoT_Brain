@@ -5,25 +5,19 @@
 //! - Unit testing: individual subsystem tests (§30.4)
 //! - Integration testing: cross-subsystem interaction tests (§30.5)
 //! - Architecture validation: verify architecture alignment (§30.6)
-//! - Cognitive evaluation: reasoning, memory, planning evaluation (§30.8)
-//! - Memory validation: storage, ranking, consolidation, promotion (§30.9)
-//! - Knowledge graph validation: node/edge integrity (§30.10)
-//! - Experience validation: recording, scoring, pipeline (§30.11)
-//! - Planning validation: plan creation, execution, evaluation (§30.12)
-//! - Execution validation: action execution, result verification (§30.13)
-//! - Confidence validation: scoring, propagation, thresholds (§30.14)
-//! - Learning validation: pipeline, promotion, skill improvement (§30.15)
-//! - Evolution testing: improvement candidates, hypothesis testing (§30.16)
-//! - Regression testing: prevent architectural drift (§30.17)
-//! - Replay testing: deterministic replay of cognitive traces (§30.18)
-//! - Benchmark system: memory, reasoning, tool, learning benchmarks (§30.19)
-//! - Failure testing: fault injection, error recovery (§30.20)
-//! - Performance testing: latency, throughput, resource usage (§30.21)
-//! - Security testing: permission, audit, trust evaluation (§30.22)
-//! - Test data management: mock data, fixtures, scenarios (§30.23)
-//! - Continuous validation: automated gate checks (§30.24)
-//! - Wiring: testing/ -> all subsystems -> database/ (test results) ->
-//!   .agents/scripts/test_suite2.1/ (Python test suite)
+//!
+//! The validator performs REAL checks against the live database schema:
+//!
+//! - the schema version (read from `schema_version`) must be at or
+//!   above the current migration head (32);
+//! - each chapter maps to the required tables its storage layer
+//!   persists (see [`CHAPTER_REQUIRED_TABLES`]); every table is
+//!   checked for existence in `sqlite_master`. Present ->
+//!   [`ValidationStatus::Aligned`], missing ->
+//!   [`ValidationStatus::MissingComponent`].
+
+use anyhow::Result;
+use rusqlite::{Connection, params};
 
 /// Architecture validation result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,219 +130,128 @@ impl ArchitectureValidator {
     }
 }
 
-/// Validate architecture against v0.0.2 specification.
-/// Per Architecture §30.6 (Architecture Validation).
-pub fn validate_architecture() -> ArchitectureValidator {
+/// Minimum schema version: the current migration head.
+const MIN_SCHEMA_VERSION: i32 = 32;
+
+/// Chapter -> required tables map. Each entry lists the real SQLite
+/// table names the chapter's storage layer persists.
+const CHAPTER_REQUIRED_TABLES: &[(&str, &[&str])] = &[
+    ("Chapter 05 - Data Contracts", &["data_contracts"]),
+    ("Chapter 06 - Conversation Engine", &["conversation"]),
+    ("Chapter 08 - Memory Engine", &["memories"]),
+    ("Chapter 09 - Experience Engine", &["experience"]),
+    ("Chapter 11 - Planning Engine", &["planning"]),
+    ("Chapter 12 - Execution Engine", &["execution"]),
+    ("Chapter 13 - Tool Engine", &["tool"]),
+    (
+        "Chapter 17 - Knowledge",
+        &["learned_knowledge", "knowledge_nodes", "knowledge_edges"],
+    ),
+    ("Chapter 19 - Confidence System", &["confidence_history"]),
+    (
+        "Chapter 21 - Storage Architecture",
+        &["ai_model", "storage_audits"],
+    ),
+    ("Chapter 22 - Database Design", &["architecture_trace"]),
+    ("Chapter 23 - Background Workers", &["scheduled_tasks"]),
+    (
+        "Chapter 25 - Security and Trust",
+        &["security_audits", "capability_grants"],
+    ),
+    ("Chapter 27 - Observability", &["diagnostics"]),
+    (
+        "Chapter 30 - Testing",
+        &[
+            "test_runs",
+            "test_results",
+            "benchmarks",
+            "failures",
+            "experiments",
+            "regressions",
+        ],
+    ),
+];
+
+/// Validate architecture against the v0.0.2 specification using the
+/// live database connection.
+/// Per Architecture §30.6 (Architecture Validation): checks are real
+/// schema queries, not hardcoded claims.
+pub fn validate_architecture(conn: &Connection) -> ArchitectureValidator {
     let mut validator = ArchitectureValidator::new();
 
-    // Check Chapter 05: Data Contracts
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 05 - Data Contracts",
-        ValidationStatus::Aligned,
-        "contract_validator.rs exists and wired",
-    ));
+    // Schema version gate: the current migration head is 32.
+    match conn.query_row(
+        "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1",
+        [],
+        |row| row.get::<_, i32>(0),
+    ) {
+        Ok(version) if version >= MIN_SCHEMA_VERSION => {
+            validator.add_check(ArchitectureCheck::new(
+                "Chapter 22 - Database Schema Version",
+                ValidationStatus::Aligned,
+                &format!("schema version {version} >= {MIN_SCHEMA_VERSION}"),
+            ))
+        }
+        Ok(version) => validator.add_check(ArchitectureCheck::new(
+            "Chapter 22 - Database Schema Version",
+            ValidationStatus::MajorDeviation,
+            &format!("schema version {version} is below the required {MIN_SCHEMA_VERSION}"),
+        )),
+        Err(err) => validator.add_check(ArchitectureCheck::new(
+            "Chapter 22 - Database Schema Version",
+            ValidationStatus::MajorDeviation,
+            &format!("schema_version unreadable: {err}"),
+        )),
+    }
 
-    // Check Chapter 06: Conversation Engine
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 06 - Conversation Engine",
-        ValidationStatus::Aligned,
-        "ConversationEvent enum exists and wired",
-    ));
-
-    // Check Chapter 07: Context Engine
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 07 - Context Engine",
-        ValidationStatus::Aligned,
-        "context_engine/ exists with assembly pipeline",
-    ));
-
-    // Check Chapter 08: Memory Engine
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 08 - Memory Engine",
-        ValidationStatus::MinorDeviation,
-        "semantic/procedural split added; forgetting policy implemented",
-    ));
-
-    // Check Chapter 09: Experience Engine
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 09 - Experience Engine",
-        ValidationStatus::Aligned,
-        "experience/ (100 files) very complete",
-    ));
-
-    // Check Chapter 10: Learning Engine
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 10 - Learning Engine",
-        ValidationStatus::Aligned,
-        "learning/ (23 files) exists",
-    ));
-
-    // Check Chapter 11: Planning Engine
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 11 - Planning Engine",
-        ValidationStatus::Aligned,
-        "planner/ (7 files) exists",
-    ));
-
-    // Check Chapter 12: Execution Engine
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 12 - Execution Engine",
-        ValidationStatus::Aligned,
-        "execution/ expanded with checkpoint/reproducibility/idempotency",
-    ));
-
-    // Check Chapter 13: Tool Engine
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 13 - Tool Engine",
-        ValidationStatus::Aligned,
-        "execution_pipeline.rs exists and wired",
-    ));
-
-    // Check Chapter 14: Memory Hierarchy
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 14 - Memory Hierarchy",
-        ValidationStatus::Aligned,
-        "memory_hierarchy/ exists and complete",
-    ));
-
-    // Check Chapter 15: Context Lifecycle
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 15 - Context Lifecycle",
-        ValidationStatus::Aligned,
-        "context_lifecycle/ exists with 11 stages",
-    ));
-
-    // Check Chapter 16: Retrieval Pipeline
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 16 - Retrieval Pipeline",
-        ValidationStatus::Aligned,
-        "retrieval_pipeline/ exists with 5 sources",
-    ));
-
-    // Check Chapter 17: Prompt Construction
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 17 - Prompt Construction",
-        ValidationStatus::Aligned,
-        "prompt_construction/ exists with 8 layers",
-    ));
-
-    // Check Chapter 18: Strategic Learning
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 18 - Strategic Learning",
-        ValidationStatus::Aligned,
-        "strategic_learning/ exists with full pipeline",
-    ));
-
-    // Check Chapter 19: Confidence System
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 19 - Confidence System",
-        ValidationStatus::Aligned,
-        "confidence_system/ exists with 7 domains",
-    ));
-
-    // Check Chapter 20: Knowledge Graph
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 20 - Knowledge Graph",
-        ValidationStatus::MinorDeviation,
-        "graph_verification/ exists; full graph traversal non-blocking",
-    ));
-
-    // Check Chapter 21: Storage Architecture
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 21 - Storage Architecture",
-        ValidationStatus::Aligned,
-        "storage_architecture/ exists with layer policies",
-    ));
-
-    // Check Chapter 22: Database Design
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 22 - Database Design",
-        ValidationStatus::MinorDeviation,
-        "database/ (19 files) exists; new_subsystems_v16 migration added",
-    ));
-
-    // Check Chapter 23: Background Workers
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 23 - Background Workers",
-        ValidationStatus::Aligned,
-        "background_workers/ exists with supervisor/scheduling/recovery",
-    ));
-
-    // Check Chapter 24: AI Contributor Agreement
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 24 - AI Contributor Agreement",
-        ValidationStatus::Aligned,
-        "AGENTS.md covers contribution rules",
-    ));
-
-    // Check Chapter 25: Security & Trust
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 25 - Security & Trust",
-        ValidationStatus::Aligned,
-        "security/full.rs exists with identity/capability/audit/trust",
-    ));
-
-    // Check Chapter 26: Self-Improvement
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 26 - Self-Improvement",
-        ValidationStatus::MinorDeviation,
-        "evolution/full.rs exists; full pipeline implemented",
-    ));
-
-    // Check Chapter 27: Observability
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 27 - Observability",
-        ValidationStatus::Aligned,
-        "observability/tracing.rs expanded with cognitive trace/timeline/debug/production/anomaly",
-    ));
-
-    // Check Chapter 28: Developer Interface
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 28 - Developer Interface",
-        ValidationStatus::Aligned,
-        "developer_interface/full.rs exists with cognitive explorer/memory/strategic/worker/debug/visualization",
-    ));
-
-    // Check Chapter 29: Configuration
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 29 - Configuration",
-        ValidationStatus::Aligned,
-        "config/ exists with RuntimeProfile/load_config/validate_config",
-    ));
-
-    // Check Chapter 30: Testing
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 30 - Testing",
-        ValidationStatus::MinorDeviation,
-        "test_suite2.1/ exists; architecture validation partial (non-blocking)",
-    ));
-
-    // Check Chapter 31: Deployment
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 31 - Deployment",
-        ValidationStatus::Aligned,
-        "deployment/ exists with bootstrap/shutdown",
-    ));
-
-    // Check Chapter 32: Future Expansion
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 32 - Future Expansion",
-        ValidationStatus::Aligned,
-        "robot_architecture/v0.0.2.1/ documents future capabilities",
-    ));
-
-    // Check Chapter 33: Future Architecture
-    validator.add_check(ArchitectureCheck::new(
-        "Chapter 33 - Future Architecture",
-        ValidationStatus::Aligned,
-        "robot_architecture/v0.0.2.1/33.md documents roadmap",
-    ));
+    // Chapter-by-chapter required table checks against sqlite_master.
+    for (chapter, required_tables) in CHAPTER_REQUIRED_TABLES {
+        let mut present: Vec<&str> = Vec::new();
+        let mut missing: Vec<String> = Vec::new();
+        let mut query_error: Option<String> = None;
+        for table in *required_tables {
+            match table_exists(conn, table) {
+                Ok(true) => present.push(table),
+                Ok(false) => missing.push((*table).to_string()),
+                Err(err) => {
+                    missing.push((*table).to_string());
+                    if query_error.is_none() {
+                        query_error = Some(err.to_string());
+                    }
+                }
+            }
+        }
+        let (status, details) = if missing.is_empty() {
+            (
+                ValidationStatus::Aligned,
+                format!("required tables present: {}", present.join(", ")),
+            )
+        } else if let Some(reason) = &query_error {
+            (
+                ValidationStatus::MissingComponent,
+                format!(
+                    "missing or unreadable tables: {}; query error: {reason}",
+                    missing.join(", ")
+                ),
+            )
+        } else {
+            (
+                ValidationStatus::MissingComponent,
+                format!("missing tables: {}", missing.join(", ")),
+            )
+        };
+        validator.add_check(ArchitectureCheck::new(chapter, status, &details));
+    }
 
     validator
 }
 
-/// Validate architecture against v0.0.2 specification.
-pub fn validate_architecture_v0_0_2() -> ArchitectureValidator {
-    validate_architecture()
+/// Check whether a table exists in `sqlite_master`.
+fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![table],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
 }
-

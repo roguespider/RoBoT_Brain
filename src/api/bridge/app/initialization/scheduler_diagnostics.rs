@@ -39,7 +39,10 @@ pub async fn run_scheduler_probe() -> std::result::Result<(), String> {
             crate::experience::scheduler::TaskSchedule::Manual,
         )
         .await
-        .unwrap_or_else(|_| String::new());
+        .unwrap_or_else(|e| {
+            tracing::warn!("Scheduler diagnostics probe task creation failed: {e}");
+            String::new()
+        });
 
     let loaded = scheduler.load_tasks().await;
     let loaded_count = loaded.as_ref().map(|t| t.len()).unwrap_or(0);

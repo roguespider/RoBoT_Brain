@@ -24,7 +24,8 @@ pub async fn verify_hypothesis_pipeline(app: &App) -> std::result::Result<(), St
                     guard.get_graph(),
                 ))
             })
-            .unwrap_or_else(|_| {
+            .unwrap_or_else(|e| {
+                tracing::warn!("Hypothesis engine lock poisoned during pipeline probe: {e}");
                 std::sync::Arc::new(crate::experience::hypothesis::HypothesisEngine::new())
             }),
         app.mcp_context.bus.clone(),

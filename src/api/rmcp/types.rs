@@ -71,6 +71,7 @@ impl McpServerHandler {
             "workflow",
             "world_model",
             "conversation",
+            "testing",
         ] {
             if self.is_handler_available(cat) {
                 tracing::info!(category = cat, "Handler category available");
@@ -217,6 +218,7 @@ impl McpServerHandler {
             "workflow" => self.handlers.workflow.is_some(),
             "world_model" => self.handlers.world_model.is_some(),
             "conversation" => self.handlers.conversation.is_some(),
+            "testing" => self.handlers.testing.is_some(),
             _ => false,
         }
     }

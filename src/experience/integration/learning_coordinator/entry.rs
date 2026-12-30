@@ -361,8 +361,9 @@ impl<'a> EntryMethods<'a> {
             );
 
             // Transfer the newly generalized knowledge to a sibling domain.
-            let knowledge_ids: Vec<Uuid> =
-                gen_result.patterns.iter().map(|_| Uuid::new_v4()).collect();
+            let knowledge_ids: Vec<Uuid> = std::iter::repeat_with(Uuid::new_v4)
+                .take(gen_result.patterns.len())
+                .collect();
             let transfer_result = generalization_methods
                 .transfer_knowledge("default", "general", knowledge_ids)
                 .await?;

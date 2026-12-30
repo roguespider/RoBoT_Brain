@@ -44,7 +44,10 @@ pub fn is_archive_file(path: &Path) -> bool {
 pub fn file_info_size(path: &str) -> String {
     std::fs::metadata(path)
         .map(|m| format_size(m.len()))
-        .unwrap_or_else(|_| "unknown size".to_string())
+        .unwrap_or_else(|e| {
+            tracing::debug!("failed to read metadata for size display of {path}: {e}");
+            "unknown size".to_string()
+        })
 }
 
 /// Format bytes as human-readable string

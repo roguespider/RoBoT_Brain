@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use crate::api::bridge::tools::ingestor::file_collector::normalize_path;
 
 // Global ingest tracker
-static INGEST_TRACKER: std::sync::OnceLock<tokio::sync::Mutex<IngestTracker>> = std::sync::OnceLock::new();
+static INGEST_TRACKER: std::sync::OnceLock<tokio::sync::Mutex<IngestTracker>> =
+    std::sync::OnceLock::new();
 
 /// Tracks recently ingested files for deletion verification
 /// This prevents agents from deleting files without proper ingestion
@@ -42,24 +43,28 @@ impl IngestTracker {
             .to_lowercase();
 
         // Check exact match
-        if self.recently_ingested.iter().any(|p| {
-            Path::new(p).to_path_buf().to_string_lossy().to_lowercase() == normalized
-        }) {
+        if self
+            .recently_ingested
+            .iter()
+            .any(|p| Path::new(p).to_path_buf().to_string_lossy().to_lowercase() == normalized)
+        {
             return true;
         }
 
-        // Check if it's in files_to_import (allow deletion of any file from import folder)
-        if let Ok(exe_path) = std::env::current_exe()
-            && let Some(exe_dir) = exe_path.parent() {
-                let import_folder = exe_dir.join("files_to_import");
-                if let Ok(file_path_buf) = Path::new(file_path).canonicalize()
-                    && let Ok(import_canonical) = import_folder.canonicalize() {
-                        // Normalize both paths to handle Windows extended-length paths
-                        let file_normalized = normalize_path(file_path_buf);
-                        let import_normalized = normalize_path(import_canonical);
-                        return file_normalized.starts_with(import_normalized);
-                    }
+        // Check if it's in files_to_import (allow deletion of any file from
+        // the import folder). The folder location is centralized in the
+        // deployment path manager (MCP workflow contract: beside the exe).
+        if let Ok(pm) = crate::deployment::paths::PathManager::new() {
+            let import_folder = pm.files_to_import_dir();
+            if let Ok(file_path_buf) = Path::new(file_path).canonicalize()
+                && let Ok(import_canonical) = import_folder.canonicalize()
+            {
+                // Normalize both paths to handle Windows extended-length paths
+                let file_normalized = normalize_path(file_path_buf);
+                let import_normalized = normalize_path(import_canonical);
+                return file_normalized.starts_with(import_normalized);
             }
+        }
 
         false
     }

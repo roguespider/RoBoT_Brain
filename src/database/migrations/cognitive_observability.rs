@@ -27,6 +27,7 @@ pub fn run(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_cognitive_events_timestamp
         ON cognitive_events(timestamp);
 
+        -- Live writer: src/tracing/mod.rs:182 (record_decision)
         CREATE TABLE IF NOT EXISTS decision_records (
             id TEXT PRIMARY KEY,
             correlation_id TEXT NOT NULL,

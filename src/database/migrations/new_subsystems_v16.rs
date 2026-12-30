@@ -48,6 +48,7 @@ pub fn run(conn: &Connection) -> Result<(), Error> {
         );
 
         -- Context lifecycle table (Chapter 15)
+        -- Live writer: src/context/mod.rs:382 (ContextEngine::persist_lifecycle)
         CREATE TABLE IF NOT EXISTS context_lifecycle (
             correlation_id TEXT PRIMARY KEY,
             stage TEXT,
@@ -59,6 +60,7 @@ pub fn run(conn: &Connection) -> Result<(), Error> {
         );
 
         -- Retrieval pipeline table (Chapter 16)
+        -- Live writer: src/api/bridge/tools/memory/handlers/search.rs:19 (execute_search_memory)
         CREATE TABLE IF NOT EXISTS retrieval_queries (
             query_id TEXT PRIMARY KEY,
             original_query TEXT,
@@ -70,6 +72,7 @@ pub fn run(conn: &Connection) -> Result<(), Error> {
         );
 
         -- Confidence system table (Chapter 19)
+        -- Live writer: src/memory/mod.rs:307 (MemoryEngine::store)
         CREATE TABLE IF NOT EXISTS confidence_scores (
             score_id TEXT PRIMARY KEY,
             domain TEXT,
@@ -81,6 +84,7 @@ pub fn run(conn: &Connection) -> Result<(), Error> {
         );
 
         -- Storage architecture audit (Chapter 21)
+        -- Live writer: src/api/bridge/tools/memory/handlers/store.rs:30 (execute_store_memory)
         CREATE TABLE IF NOT EXISTS storage_audits (
             audit_id TEXT PRIMARY KEY,
             data_id TEXT,
@@ -107,6 +111,7 @@ pub fn run(conn: &Connection) -> Result<(), Error> {
         );
 
         -- Event router table (Chapter 4)
+        -- Live writer: src/api/acp/router.rs:95 (AcpRouter::record_routed_event)
         CREATE TABLE IF NOT EXISTS routed_events (
             event_id TEXT PRIMARY KEY,
             source_subsystem TEXT,
@@ -134,6 +139,7 @@ pub fn run(conn: &Connection) -> Result<(), Error> {
         );
 
         -- Developer interface commands (Chapter 28)
+        -- Live writer: src/api/mcp/handlers/developer_interface_handler.rs:26 (execute_control_command)
         CREATE TABLE IF NOT EXISTS developer_commands (
             command_id TEXT PRIMARY KEY,
             command_name TEXT,

@@ -110,6 +110,11 @@ pub struct McpContext {
     /// Workflow enforcement engine (Architecture §22 workflow gate).
     pub enforcer: Arc<WorkflowEnforcer>,
 
+    /// Shared human approval queue (Architecture Chapter 12 "Human Approval"):
+    /// the workflow engine gates sensitive step actions on it (producer);
+    /// the human action path resolves its requests (consumer).
+    pub approval_queue: crate::execution::approval::ApprovalQueue,
+
     /// Conversation Engine (Architecture Chapter 6).
     pub conversation_engine: Arc<std::sync::Mutex<ConversationEngine>>,
 
@@ -151,6 +156,7 @@ impl McpContext {
             shared_personality: personality,
             world_model,
             enforcer,
+            approval_queue,
             conversation_engine,
             storage,
         } = systems;
@@ -192,6 +198,7 @@ impl McpContext {
             safety_gate,
             world_model,
             enforcer,
+            approval_queue,
             conversation_engine,
             storage: std::sync::Mutex::new(storage),
             server_info: McpServerInfo::from_name_version(

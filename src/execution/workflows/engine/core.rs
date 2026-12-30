@@ -16,11 +16,12 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::api::bridge::tools::ToolOutput;
-use crate::experience::metrics::MetricsCollector;
+use crate::execution::approval;
 use crate::execution::workflows::engine::types::{
     StepResult, StepStatus, Workflow, WorkflowEngine, WorkflowFailurePolicy, WorkflowStatus,
     WorkflowStep,
 };
+use crate::experience::metrics::MetricsCollector;
 
 /// Actions that should skip memory read (already do their own lookup)
 pub const SKIP_MEMORY_READ: &[&str] = &[
@@ -47,7 +48,19 @@ impl WorkflowEngine {
             database: Some(database),
             coordinator: Some(coordinator),
             memory_retrieval,
+            approval_queue: None,
         }
+    }
+
+    /// Install the shared human approval queue (Architecture Chapter 12
+    /// "Human Approval"): sensitive step actions are gated through it
+    /// (producer side). The consumer side resolves requests via the human
+    /// action path (`HumanAction::ApproveAction` / `RejectProposal`).
+    ///
+    /// Live caller: `setup_planner_workflow_acp` in
+    /// `src/api/bridge/app/initialization/workflow_acp.rs`.
+    pub fn set_approval_queue(&mut self, queue: crate::execution::approval::ApprovalQueue) {
+        self.approval_queue = Some(queue);
     }
 
     /// Create a new workflow definition
@@ -92,7 +105,7 @@ impl WorkflowEngine {
                 action: action.into(),
                 parameters: HashMap::new(),
                 retry_count: 0,
-                max_retries: 3,
+                retry_policy: crate::execution::RetryPolicy::default(),
                 timeout_seconds: 300,
                 depends_on: Vec::new(),
                 on_success: None,
@@ -372,8 +385,31 @@ impl WorkflowEngine {
             );
         }
 
-        // Try up to max_retries + 1 times (initial + retries)
-        let max_attempts = step.max_retries + 1;
+        // Human approval gate (Architecture Chapter 12 "Human Approval"): a
+        // sensitive action without an approved decision pauses the step — the
+        // engine waits for authorization. Once a human resolves the request
+        // (approve), subsequent runs of the action proceed.
+        if let Some(queue) = &self.approval_queue
+            && approval::requires_approval(&step.action)
+            && !queue.has_approved_decision(&step.action)
+        {
+            let request_id = queue.submit(&step.action, &step.name);
+            tracing::info!(
+                request_id = %request_id,
+                action = %step.action,
+                "Step paused pending human approval"
+            );
+            result.status = StepStatus::Failed;
+            result.error = Some(format!(
+                "awaiting human approval (approval request {request_id})"
+            ));
+            result.completed_at = Some(chrono::Utc::now());
+            self.metrics.increment("workflows.steps.failed").await;
+            return result;
+        }
+
+        // Try up to retry_policy.max_retries + 1 times (initial + retries)
+        let max_attempts = step.retry_policy.max_retries + 1;
         for attempt in 0..max_attempts {
             result.retry_count = attempt;
 
@@ -397,10 +433,10 @@ impl WorkflowEngine {
                     tracing::warn!("Step '{}' attempt {} failed: {}", step.name, attempt + 1, e);
 
                     // If we have retries left, continue to next attempt
-                    if attempt < step.max_retries {
-                        // Backoff between retries (short delay)
+                    if attempt < step.retry_policy.max_retries {
+                        // Backoff between retries (linear in the policy's base delay)
                         tokio::time::sleep(tokio::time::Duration::from_millis(
-                            100 * (attempt as u64 + 1),
+                            step.retry_policy.backoff_ms * (attempt as u64 + 1),
                         ))
                         .await;
                         continue;
@@ -424,6 +460,35 @@ impl WorkflowEngine {
         result
     }
 
+    /// Persist an execution trace row for a workflow run (Architecture
+    /// §27.10 trace storage, Appendix B `execution_traces`). Trace
+    /// persistence failures are logged, never propagated: the workflow
+    /// result remains authoritative.
+    fn record_execution_trace(&self, workflow_id: &str, step_count: usize, duration_ms: i64) {
+        if let Some(database) = &self.database {
+            match database.connection() {
+                Ok(conn) => {
+                    if let Err(e) = crate::database::repositories::insert_execution_trace(
+                        &conn,
+                        workflow_id,
+                        &Uuid::new_v4().to_string(),
+                        "workflow_engine",
+                        step_count as i64,
+                        duration_ms,
+                    ) {
+                        tracing::warn!(error = %e, "Failed to persist workflow execution trace");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "Workflow execution trace not persisted: no database connection"
+                    );
+                }
+            }
+        }
+    }
+
     // Execute a workflow with dependency-based ordering and failure recovery.
     /// Steps are executed in topological order respecting depends_on dependencies.
     /// Configurable failure policy determines whether to continue after step failures.
@@ -432,6 +497,7 @@ impl WorkflowEngine {
         workflow_id: &str,
         failure_policy: WorkflowFailurePolicy,
     ) -> Result<Vec<StepResult>> {
+        let execution_start = std::time::Instant::now();
         let (steps, variables) = {
             let workflows = self.workflows.read().await;
             let steps = workflows.get(workflow_id).map(|w| w.steps.clone());
@@ -447,6 +513,11 @@ impl WorkflowEngine {
         };
 
         if steps.is_empty() {
+            self.record_execution_trace(
+                workflow_id,
+                0,
+                execution_start.elapsed().as_millis() as i64,
+            );
             return Ok(Vec::new());
         }
 
@@ -547,6 +618,11 @@ impl WorkflowEngine {
                                     step_results.push(skipped);
                                 }
                             }
+                            self.record_execution_trace(
+                                workflow_id,
+                                step_results.len(),
+                                execution_start.elapsed().as_millis() as i64,
+                            );
                             return Ok(step_results);
                         }
                         WorkflowFailurePolicy::ContinueOnError => {
@@ -629,6 +705,12 @@ impl WorkflowEngine {
             self.metrics.increment("workflows.completed").await;
         }
 
+        self.record_execution_trace(
+            workflow_id,
+            step_results.len(),
+            execution_start.elapsed().as_millis() as i64,
+        );
+
         Ok(step_results)
     }
 
@@ -649,7 +731,7 @@ impl WorkflowEngine {
                 action: action.into(),
                 parameters: HashMap::new(),
                 retry_count: 0,
-                max_retries: 3,
+                retry_policy: crate::execution::RetryPolicy::default(),
                 timeout_seconds: 300,
                 depends_on,
                 on_success: None,

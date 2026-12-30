@@ -38,8 +38,16 @@ impl SqliteDatabase {
     }
 
     /// Open (or create) a database at a specific location.
+    ///
+    /// The main database file name is centralized in
+    /// [`crate::deployment::paths::MAIN_DB_FILE_NAME`]; the location stays
+    /// beside the executable per the MCP workflow contract (see the
+    /// `deployment::paths` module docs for the documented deviation from
+    /// the Chapter 31 `data/sqlite/` layout).
     pub fn initialize_at<P: AsRef<Path>>(data_dir: P) -> Result<Self> {
-        let db_path = data_dir.as_ref().join("robot_brain.db");
+        let db_path = data_dir
+            .as_ref()
+            .join(crate::deployment::paths::MAIN_DB_FILE_NAME);
 
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).context("Unable to create database directory")?;

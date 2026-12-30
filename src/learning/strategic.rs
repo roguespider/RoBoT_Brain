@@ -9,42 +9,10 @@
 //! - Wiring: learning/strategic/ -> cooboploop/ (existing loop) -> learning/ (ch 10) ->
 //!   execution/ (ch 12, feedback loop 12.34) -> database/ (strategic updates persistence)
 
-/// Strategic objective categories per Architecture §18.2.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum StrategicCategory {
-    /// System reliability improvement.
-    SystemReliability,
-    /// Memory retrieval improvement.
-    MemoryRetrieval,
-    /// Inference efficiency improvement.
-    InferenceEfficiency,
-    /// Tool capability expansion.
-    ToolCapability,
-    /// Hardware utilization improvement.
-    HardwareUtilization,
-    /// Repeated failure reduction.
-    FailureReduction,
-    /// Research capability development.
-    ResearchCapability,
-    /// Planning reliability improvement.
-    PlanningReliability,
-}
-
-impl StrategicCategory {
-    /// Return category label.
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::SystemReliability => "SystemReliability",
-            Self::MemoryRetrieval => "MemoryRetrieval",
-            Self::InferenceEfficiency => "InferenceEfficiency",
-            Self::ToolCapability => "ToolCapability",
-            Self::HardwareUtilization => "HardwareUtilization",
-            Self::FailureReduction => "FailureReduction",
-            Self::ResearchCapability => "ResearchCapability",
-            Self::PlanningReliability => "PlanningReliability",
-        }
-    }
-}
+// Strategic objective categories use ONE canonical enum:
+// crate::scheduler::cooboploop::strategic::StrategicObjective (Architecture
+// §18.2). The former duplicate StrategicCategory enum was removed; the
+// learning engine and the CoObOpLoop registry now share the same type.
 
 /// A strategic objective defining a long-term improvement goal.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,8 +21,9 @@ pub(crate) struct StrategicObjective {
     pub id: String,
     /// Objective name.
     pub name: String,
-    /// Category.
-    pub category: StrategicCategory,
+    /// Category — canonical enum shared with the CoObOpLoop registry:
+    /// crate::scheduler::cooboploop::strategic::StrategicObjective.
+    pub category: crate::scheduler::cooboploop::strategic::StrategicObjective,
     /// Description.
     pub description: String,
     /// Priority (higher = more important).
@@ -74,7 +43,7 @@ impl StrategicObjective {
     pub fn new(
         id: &str,
         name: &str,
-        category: StrategicCategory,
+        category: crate::scheduler::cooboploop::strategic::StrategicObjective,
         description: &str,
         priority: u32,
     ) -> Self {

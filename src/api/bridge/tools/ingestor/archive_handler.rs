@@ -11,9 +11,19 @@ use zip::ZipArchive;
 
 use crate::api::bridge::tools::ingestor::file_collector::collect_all_files_recursive;
 
-/// Get the base temp directory for archive extraction
+/// Get the base temp directory for archive extraction.
+///
+/// Uses the standardized `temp/` deployment directory (Architecture
+/// Chapter 31, "Directory Structure") when the install directory can be
+/// resolved, and falls back to the OS temporary directory otherwise.
 pub fn get_archive_temp_dir() -> PathBuf {
-    std::env::temp_dir().join("robot_brain_extract")
+    match crate::deployment::paths::PathManager::new() {
+        Ok(pm) => pm.temp_dir().join("robot_brain_extract"),
+        Err(e) => {
+            tracing::debug!("Archive temp dir falling back to OS temp dir: {e}");
+            std::env::temp_dir().join("robot_brain_extract")
+        }
+    }
 }
 
 /// Create a unique temp directory for archive extraction
@@ -22,7 +32,10 @@ pub fn create_archive_temp_dir(archive_name: &str) -> PathBuf {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or_else(
-            |_| {
+            |e| {
+                tracing::debug!(
+                    "System clock predates UNIX epoch while timestamping archive dir: {e}"
+                );
                 std::time::UNIX_EPOCH
                     .elapsed()
                     .unwrap_or_default()

@@ -170,4 +170,23 @@ impl AcpMessageType {
             Self::Request | Self::Query | Self::Subscribe | Self::Unsubscribe
         )
     }
+
+    /// Stable lowercase wire label for this message type.
+    ///
+    /// Used by the ACP router to persist the direction of every routed
+    /// message (`routed_events.direction`) with the same snake_case label
+    /// the enum uses on the wire (matching its serde representation).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::Response => "response",
+            Self::Query => "query",
+            Self::Inform => "inform",
+            Self::Ack => "ack",
+            Self::Error => "error",
+            Self::Subscribe => "subscribe",
+            Self::Unsubscribe => "unsubscribe",
+            Self::Publish => "publish",
+        }
+    }
 }

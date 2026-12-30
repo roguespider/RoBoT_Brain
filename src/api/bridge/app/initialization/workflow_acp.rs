@@ -4,11 +4,11 @@
 use std::sync::Arc;
 
 use crate::api::acp::{AcpRegistry, AcpRouter};
+use crate::execution::workflows::engine::WorkflowEngine;
 use crate::experience::coordinator::ExperienceCoordinator;
 use crate::experience::metrics::MetricsCollector;
 use crate::memory::retrieval::MemoryRetrieval;
 use crate::planning::{Planner, PolicyEngine};
-use crate::execution::workflows::engine::WorkflowEngine;
 
 /// Build the planner, workflow engine, and ACP router/registry.
 ///
@@ -22,6 +22,7 @@ pub async fn setup_planner_workflow_acp(
     policy_engine: &Arc<PolicyEngine>,
     shared_personality: &Arc<std::sync::Mutex<crate::common::personality::Personality>>,
     memory_retrieval: Option<Arc<MemoryRetrieval>>,
+    approval_queue: crate::execution::approval::ApprovalQueue,
 ) -> (
     Arc<Planner>,
     Arc<WorkflowEngine>,
@@ -30,6 +31,22 @@ pub async fn setup_planner_workflow_acp(
 ) {
     // Create planning system
     let mut planner = Planner::new(metrics.clone());
+
+    // Wire durable PlanningState persistence and restore any persisted state
+    // (spec design principle: long-running objectives survive across sessions
+    // through persistent planning state).
+    planner.set_database(database.clone());
+    match planner.restore_persisted_state().await {
+        Ok(checkpoint_count) => {
+            tracing::info!(
+                checkpoints = checkpoint_count,
+                "Planning state restored from persistence"
+            );
+        }
+        Err(e) => {
+            tracing::warn!("Planning state restore failed: {e}");
+        }
+    }
 
     // Wire personality creativity into planner for decision-making
     let shared_personality_clone = shared_personality.clone();
@@ -55,17 +72,23 @@ pub async fn setup_planner_workflow_acp(
 
     // Create workflow engine with database access, coordinator for event integration,
     // and memory retrieval for automatic context enrichment
-    let workflow_engine = Arc::new(WorkflowEngine::with_database_and_coordinator(
+    let mut workflow_engine = WorkflowEngine::with_database_and_coordinator(
         metrics.clone(),
         database.clone(),
         coordinator.clone(),
         memory_retrieval,
-    ));
+    );
+    // Human approval gate (Architecture Chapter 12): the engine produces
+    // approval requests for sensitive step actions; the human action path
+    // consumes them through the same shared queue instance.
+    workflow_engine.set_approval_queue(approval_queue);
+    let workflow_engine = Arc::new(workflow_engine);
     tracing::info!("Workflow engine initialized with coordinator and memory retrieval");
 
-    // Create ACP router and registry
+    // Create ACP router and registry. The router persists every routed
+    // message to the `routed_events` table (spec Chapter 4 audit trail).
     let acp_registry = Arc::new(AcpRegistry::new());
-    let acp_router = Arc::new(AcpRouter::new(acp_registry.clone()));
+    let acp_router = Arc::new(AcpRouter::new(acp_registry.clone()).with_database(database.clone()));
 
     // Register a default Inform broadcast handler so broadcast-style ACP
     // messages are observed even when no agent-specific handler exists.

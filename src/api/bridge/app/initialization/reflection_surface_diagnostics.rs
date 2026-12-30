@@ -185,7 +185,10 @@ async fn verify_pipeline_contradicting(app: &App) {
                     guard.get_graph(),
                 ))
             })
-            .unwrap_or_else(|_| {
+            .unwrap_or_else(|e| {
+                tracing::warn!(
+                    "Hypothesis engine lock poisoned during contradicting-evidence probe: {e}"
+                );
                 std::sync::Arc::new(crate::experience::hypothesis::HypothesisEngine::new())
             }),
         app.mcp_context.bus.clone(),

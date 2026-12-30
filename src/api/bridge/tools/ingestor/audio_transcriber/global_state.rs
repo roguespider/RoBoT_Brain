@@ -1,6 +1,8 @@
 // src/api/bridge/tools/ingestor/audio_transcriber/global_state.rs
 //! Global transcriber singleton and model caching
 
+use std::path::{Path, PathBuf};
+
 use anyhow::Result;
 
 use super::core::WhisperTranscriber;
@@ -9,19 +11,26 @@ use super::core::WhisperTranscriber;
 static TRANSCRIBER: std::sync::OnceLock<std::sync::Mutex<WhisperTranscriber>> =
     std::sync::OnceLock::new();
 
-/// Check if model is cached and ready for use (non-blocking)
+/// Check if model is cached and ready for use (non-blocking).
+///
+/// Checks the managed deployment directory first (Chapter 31 layout:
+/// `models/speech/` via the path manager), then the standard HuggingFace
+/// cache locations (`HF_HUB_CACHE` or `~/.cache/huggingface/hub`). The
+/// HuggingFace cache convention itself is preserved unchanged.
 pub fn is_model_cached() -> bool {
-    // Check standard HuggingFace cache locations
-    let possible_paths = [
-        std::env::var("HF_HUB_CACHE").ok(),
-        Some(format!(
-            "{}/.cache/huggingface/hub",
-            std::env::var("HOME").unwrap_or_default()
-        )),
-    ];
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(pm) = crate::deployment::paths::PathManager::new() {
+        candidates.push(pm.models_speech_dir());
+    }
+    if let Ok(hf_cache) = std::env::var("HF_HUB_CACHE") {
+        candidates.push(PathBuf::from(hf_cache));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(Path::new(&home).join(".cache/huggingface/hub"));
+    }
 
-    for cache_dir in possible_paths.into_iter().flatten() {
-        let model_path = std::path::Path::new(&cache_dir).join("models--openai--whisper-base");
+    for cache_dir in &candidates {
+        let model_path = cache_dir.join("models--openai--whisper-base");
         if model_path.join("models/model.safetensors").exists()
             && model_path.join("config.json").exists()
         {

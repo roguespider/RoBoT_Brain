@@ -177,12 +177,29 @@ impl Scheduler {
         task_type: TaskType,
         schedule: TaskSchedule,
     ) -> Result<String> {
-        let id = Uuid::new_v4().to_string();
+        let name = name.into();
         let next_run = Self::calculate_next_run(&schedule);
-
+        // Dedupe by name: repeated startups must not insert duplicate rows, each
+        // duplicate fires on every scheduler tick.
+        if let Some(mut existing) = self
+            .list_tasks()
+            .await?
+            .into_iter()
+            .find(|t| t.name == name)
+        {
+            existing.task_type = task_type;
+            existing.schedule = schedule.clone();
+            existing.status = TaskStatus::Scheduled;
+            existing.next_run = next_run;
+            existing.failure_count = 0;
+            let conn = self.database.connection()?;
+            queries::insert_scheduled_task(&conn, &existing)?;
+            tracing::info!("Scheduled task already exists, refreshed: {}", existing.id);
+            return Ok(existing.id);
+        }
         let task = ScheduledTask {
-            id: id.clone(),
-            name: name.into(),
+            id: Uuid::new_v4().to_string(),
+            name,
             task_type,
             schedule,
             status: TaskStatus::Scheduled,
@@ -191,7 +208,6 @@ impl Scheduler {
             failure_count: 0,
             created_at: Utc::now(),
         };
-
         self.schedule(task).await
     }
 
@@ -272,12 +288,13 @@ impl Scheduler {
     pub async fn enable_task(&self, id: &str) -> Result<()> {
         let conn = self.database.connection()?;
         if let Some(mut task) = queries::get_scheduled_task(&conn, id)?
-            && task.status == TaskStatus::Disabled {
-                task.status = TaskStatus::Scheduled;
-                task.failure_count = 0;
-                task.next_run = Self::calculate_next_run(&task.schedule);
-                queries::insert_scheduled_task(&conn, &task)?;
-            }
+            && task.status == TaskStatus::Disabled
+        {
+            task.status = TaskStatus::Scheduled;
+            task.failure_count = 0;
+            task.next_run = Self::calculate_next_run(&task.schedule);
+            queries::insert_scheduled_task(&conn, &task)?;
+        }
         Ok(())
     }
 
@@ -399,13 +416,14 @@ impl Scheduler {
 
             // Periodically log stats (every 10 cycles = 5 minutes)
             if cycle_count.is_multiple_of(10)
-                && let Ok(stats) = self.get_stats().await {
-                    tracing::debug!(
-                        "Scheduler stats: {} total tasks, {} failures",
-                        stats.total_tasks,
-                        stats.total_failures
-                    );
-                }
+                && let Ok(stats) = self.get_stats().await
+            {
+                tracing::debug!(
+                    "Scheduler stats: {} total tasks, {} failures",
+                    stats.total_tasks,
+                    stats.total_failures
+                );
+            }
 
             // Periodically cleanup disabled tasks older than 7 days (every 20 cycles = 10 minutes)
             if cycle_count.is_multiple_of(20) {
@@ -419,10 +437,12 @@ impl Scheduler {
         if let Ok(tasks) = self.list_tasks().await {
             let cutoff = Utc::now() - chrono::Duration::days(7);
             for task in tasks {
-                if task.status == TaskStatus::Disabled && task.created_at < cutoff
-                    && let Err(e) = self.delete_task(&task.id).await {
-                        tracing::warn!("Failed to cleanup old task {}: {}", task.id, e);
-                    }
+                if task.status == TaskStatus::Disabled
+                    && task.created_at < cutoff
+                    && let Err(e) = self.delete_task(&task.id).await
+                {
+                    tracing::warn!("Failed to cleanup old task {}: {}", task.id, e);
+                }
             }
         }
     }

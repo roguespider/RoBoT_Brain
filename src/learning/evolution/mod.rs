@@ -1,653 +1,280 @@
 //! Self-Improvement and Evolution (Architecture Chapter 26).
+//!
+//! Splits: types, records, candidates, managers modules.
 
-/// An improvement candidate tracking a proposed change.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ImprovementCandidate {
-    /// Candidate identifier.
-    pub id: String,
-    /// Observation that triggered the candidate.
-    pub observation: String,
-    /// Hypothesis for improvement.
-    pub hypothesis: String,
-    /// Evidence supporting the hypothesis.
-    pub evidence: Vec<String>,
-    /// Confidence score (0.0-1.0).
-    pub confidence: f32,
-    /// Status (proposed, testing, accepted, rejected).
-    pub status: String,
-    /// Timestamp.
-    pub timestamp: i64,
-}
+pub mod candidates;
+pub mod managers;
+pub mod records;
+pub mod types;
 
-impl ImprovementCandidate {
-    /// Create a new candidate.
-    pub fn new(observation: &str, hypothesis: &str) -> Self {
-        Self {
-            id: uuid::Uuid::new_v4().to_string(),
-            observation: observation.to_string(),
-            hypothesis: hypothesis.to_string(),
-            evidence: Vec::new(),
-            confidence: 0.0,
-            status: "proposed".to_string(),
-            timestamp: chrono::Utc::now().timestamp(),
-        }
-    }
+pub use candidates::ControlledExperiment;
+pub use candidates::ImprovementCandidate;
+pub use managers::{EvolutionManager, FullEvolutionManager};
+pub use records::{
+    ArchitectureEvolutionRecord, EvolutionMemoryRecord, GraphEvolutionRecord,
+    MemoryEvolutionRecord, SkillEvolutionRecord, WorkflowEvolutionRecord,
+};
+pub use types::{EvolutionLadder, EvolutionStage, ImprovementPipeline};
 
-    /// Add evidence.
-    pub fn add_evidence(&mut self, evidence: &str) {
-        self.evidence.push(evidence.to_string());
-    }
-
-    /// Set confidence.
-    pub fn set_confidence(&mut self, confidence: f32) {
-        self.confidence = confidence;
-    }
-
-    /// Update status.
-    pub fn set_status(&mut self, status: &str) {
-        self.status = status.to_string();
-    }
-}
-
-/// Evolution stages per Architecture Chapter 26.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EvolutionStage {
-    Experience,
-    Candidate,
-    Hypothesis,
-    Experiment,
-    SkillEvolution,
-    WorkflowEvolution,
-    MemoryEvolution,
-    GraphEvolution,
-    Consolidation,
-}
+use std::collections::HashMap;
 
 /// Run the evolution loop over experiences.
+///
+/// Analyzes experiences for patterns, creates improvement candidates,
+/// and generates LearningUpdate objects based on the analysis.
+///
+/// Per Architecture §26: Evolution processes experiences through the
+/// Improvement Pipeline (Observation → CandidateGeneration → HypothesisTesting
+/// → Experimentation → SkillEvolution → WorkflowEvolution → MemoryEvolution
+/// → GraphEvolution → ArchitectureEvolution → Consolidation).
 pub fn run_evolution_loop(
     experiences: &[crate::common::data_contracts::experience_record::ExperienceRecord],
 ) -> Vec<crate::common::data_contracts::learning_update::LearningUpdate> {
-    // Placeholder: returns empty updates; real implementation would process experiences
-    let count = experiences.len();
-    tracing::debug!(experience_count = count, "Evolution loop checked");
-    Vec::new()
-}
-
-/// The Evolution Ladder — stages of controlled system evolution.
-/// Per Architecture §26.3 (The Evolution Ladder).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
-pub enum EvolutionLadder {
-    /// Learning stage.
-    #[default]
-    Learning,
-    /// Adaptation stage.
-    Adaptation,
-    /// Evolution stage.
-    Evolution,
-    /// Consolidation stage.
-    Consolidation,
-}
-
-impl EvolutionLadder {
-    /// Return ladder stage label.
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::Learning => "Learning",
-            Self::Adaptation => "Adaptation",
-            Self::Evolution => "Evolution",
-            Self::Consolidation => "Consolidation",
-        }
-    }
-}
-
-/// Improvement pipeline stages.
-/// Per Architecture §26.4 (Self-Improvement Loop) and §26.7 (Hypothesis System).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
-pub enum ImprovementPipeline {
-    /// Observation stage.
-    #[default]
-    Observation,
-    /// Candidate generation.
-    CandidateGeneration,
-    /// Hypothesis testing.
-    HypothesisTesting,
-    /// Experimentation.
-    Experimentation,
-    /// Skill evolution.
-    SkillEvolution,
-    /// Workflow evolution.
-    WorkflowEvolution,
-    /// Memory evolution.
-    MemoryEvolution,
-    /// Knowledge graph evolution.
-    GraphEvolution,
-    /// Architecture evolution.
-    ArchitectureEvolution,
-    /// Consolidation.
-    Consolidation,
-}
-
-impl ImprovementPipeline {
-    /// Return pipeline stage label.
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::Observation => "Observation",
-            Self::CandidateGeneration => "CandidateGeneration",
-            Self::HypothesisTesting => "HypothesisTesting",
-            Self::Experimentation => "Experimentation",
-            Self::SkillEvolution => "SkillEvolution",
-            Self::WorkflowEvolution => "WorkflowEvolution",
-            Self::MemoryEvolution => "MemoryEvolution",
-            Self::GraphEvolution => "GraphEvolution",
-            Self::ArchitectureEvolution => "ArchitectureEvolution",
-            Self::Consolidation => "Consolidation",
-        }
-    }
-}
-
-/// Controlled experimentation tracking.
-/// Per Architecture §26.8 (Controlled Experimentation).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ControlledExperiment {
-    /// Experiment identifier.
-    pub experiment_id: String,
-    /// Hypothesis being tested.
-    pub hypothesis: String,
-    /// Expected outcome.
-    pub expected_outcome: String,
-    /// Actual outcome.
-    pub actual_outcome: Option<String>,
-    /// Success status.
-    pub success: Option<bool>,
-    /// Evidence collected.
-    pub evidence: Vec<String>,
-    /// Timestamp.
-    pub timestamp: i64,
-}
-
-impl ControlledExperiment {
-    /// Create a new experiment.
-    pub fn new(experiment_id: &str, hypothesis: &str, expected: &str) -> Self {
-        Self {
-            experiment_id: experiment_id.to_string(),
-            hypothesis: hypothesis.to_string(),
-            expected_outcome: expected.to_string(),
-            actual_outcome: None,
-            success: None,
-            evidence: Vec::new(),
-            timestamp: chrono::Utc::now().timestamp(),
-        }
+    if experiences.is_empty() {
+        tracing::debug!("No experiences to process");
+        return Vec::new();
     }
 
-    /// Record actual outcome.
-    pub fn record_outcome(&mut self, actual: &str, success: bool) {
-        self.actual_outcome = Some(actual.to_string());
-        self.success = Some(success);
+    let mut updates = Vec::new();
+
+    // Group experiences by context signature for pattern analysis
+    let mut context_groups: HashMap<
+        &str,
+        Vec<&crate::common::data_contracts::experience_record::ExperienceRecord>,
+    > = HashMap::new();
+    for exp in experiences {
+        context_groups
+            .entry(exp.context_signature.as_str())
+            .or_default()
+            .push(exp);
     }
 
-    /// Add evidence.
-    pub fn add_evidence(&mut self, evidence: &str) {
-        self.evidence.push(evidence.to_string());
-    }
-}
-
-/// Skill evolution tracking.
-/// Per Architecture §26.9 (Skill Evolution).
-#[derive(Debug, Clone, PartialEq)]
-pub struct SkillEvolutionRecord {
-    /// Skill identifier.
-    pub skill_id: String,
-    /// Improvement description.
-    pub improvement: String,
-    /// Evidence count.
-    pub evidence_count: u32,
-    /// Success rate change.
-    pub success_rate_change: f32,
-    /// Applied timestamp.
-    pub applied_at: i64,
-}
-
-impl SkillEvolutionRecord {
-    /// Create a new skill evolution record.
-    pub fn new(skill_id: &str, improvement: &str) -> Self {
-        Self {
-            skill_id: skill_id.to_string(),
-            improvement: improvement.to_string(),
-            evidence_count: 0,
-            success_rate_change: 0.0,
-            applied_at: chrono::Utc::now().timestamp(),
-        }
-    }
-
-    /// Update with evidence.
-    pub fn update(&mut self, evidence: u32, rate_change: f32) {
-        self.evidence_count += evidence;
-        self.success_rate_change = rate_change;
-        self.applied_at = chrono::Utc::now().timestamp();
-    }
-}
-
-/// Workflow evolution tracking.
-/// Per Architecture §26.10 (Workflow Evolution).
-#[derive(Debug, Clone, PartialEq)]
-pub struct WorkflowEvolutionRecord {
-    /// Workflow identifier.
-    pub workflow_id: String,
-    /// Evolution description.
-    pub evolution: String,
-    /// Performance improvement.
-    pub performance_improvement: f32,
-    /// Applied timestamp.
-    pub applied_at: i64,
-}
-
-impl WorkflowEvolutionRecord {
-    /// Create a new workflow evolution record.
-    pub fn new(workflow_id: &str, evolution: &str) -> Self {
-        Self {
-            workflow_id: workflow_id.to_string(),
-            evolution: evolution.to_string(),
-            performance_improvement: 0.0,
-            applied_at: chrono::Utc::now().timestamp(),
-        }
-    }
-
-    /// Update performance improvement.
-    pub fn update_performance(&mut self, improvement: f32) {
-        self.performance_improvement = improvement.clamp(-1.0, 1.0);
-        self.applied_at = chrono::Utc::now().timestamp();
-    }
-}
-
-/// Memory evolution tracking.
-/// Per Architecture §26.11 (Memory Evolution).
-#[derive(Debug, Clone, PartialEq)]
-pub struct MemoryEvolutionRecord {
-    /// Memory identifier.
-    pub memory_id: String,
-    /// Evolution description.
-    pub evolution: String,
-    /// Confidence change.
-    pub confidence_change: f32,
-    /// Applied timestamp.
-    pub applied_at: i64,
-}
-
-impl MemoryEvolutionRecord {
-    /// Create a new memory evolution record.
-    pub fn new(memory_id: &str, evolution: &str) -> Self {
-        Self {
-            memory_id: memory_id.to_string(),
-            evolution: evolution.to_string(),
-            confidence_change: 0.0,
-            applied_at: chrono::Utc::now().timestamp(),
-        }
-    }
-
-    /// Update confidence change.
-    pub fn update_confidence(&mut self, change: f32) {
-        self.confidence_change = change.clamp(-1.0, 1.0);
-        self.applied_at = chrono::Utc::now().timestamp();
-    }
-}
-
-/// Knowledge graph evolution tracking.
-/// Per Architecture §26.12 (Knowledge Graph Evolution).
-#[derive(Debug, Clone, PartialEq)]
-pub struct GraphEvolutionRecord {
-    /// Graph identifier.
-    pub graph_id: String,
-    /// Evolution description.
-    pub evolution: String,
-    /// New relationships added.
-    pub new_relationships: u32,
-    /// Applied timestamp.
-    pub applied_at: i64,
-}
-
-impl GraphEvolutionRecord {
-    /// Create a new graph evolution record.
-    pub fn new(graph_id: &str, evolution: &str) -> Self {
-        Self {
-            graph_id: graph_id.to_string(),
-            evolution: evolution.to_string(),
-            new_relationships: 0,
-            applied_at: chrono::Utc::now().timestamp(),
-        }
-    }
-
-    /// Update new relationships.
-    pub fn update_relationships(&mut self, count: u32) {
-        self.new_relationships = count;
-        self.applied_at = chrono::Utc::now().timestamp();
-    }
-}
-
-/// Architecture evolution tracking.
-/// Per Architecture §26.13 (Architecture Evolution).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ArchitectureEvolutionRecord {
-    /// Component identifier.
-    pub component_id: String,
-    /// Evolution description.
-    pub evolution: String,
-    /// Complexity change.
-    pub complexity_change: f32,
-    /// Applied timestamp.
-    pub applied_at: i64,
-}
-
-impl ArchitectureEvolutionRecord {
-    /// Create a new architecture evolution record.
-    pub fn new(component_id: &str, evolution: &str) -> Self {
-        Self {
-            component_id: component_id.to_string(),
-            evolution: evolution.to_string(),
-            complexity_change: 0.0,
-            applied_at: chrono::Utc::now().timestamp(),
-        }
-    }
-
-    /// Update complexity change.
-    pub fn update_complexity(&mut self, change: f32) {
-        self.complexity_change = change;
-        self.applied_at = chrono::Utc::now().timestamp();
-    }
-}
-
-/// Evolution memory: records of system improvements.
-/// Per Architecture §26.17 (Evolution Memory).
-#[derive(Debug, Clone, PartialEq)]
-pub struct EvolutionMemoryRecord {
-    /// Record identifier.
-    pub id: String,
-    /// Improvement candidate ID.
-    pub candidate_id: String,
-    /// Evolution stage.
-    pub stage: EvolutionStage,
-    /// Outcome.
-    pub outcome: String,
-    /// Evidence collected.
-    pub evidence: Vec<String>,
-    /// Timestamp.
-    pub timestamp: i64,
-}
-
-impl EvolutionMemoryRecord {
-    /// Create a new evolution memory record.
-    pub fn new(candidate_id: &str, stage: EvolutionStage, outcome: &str) -> Self {
-        Self {
-            id: uuid::Uuid::new_v4().to_string(),
-            candidate_id: candidate_id.to_string(),
-            stage,
-            outcome: outcome.to_string(),
-            evidence: Vec::new(),
-            timestamp: chrono::Utc::now().timestamp(),
-        }
-    }
-
-    /// Add evidence.
-    pub fn add_evidence(&mut self, evidence: &str) {
-        self.evidence.push(evidence.to_string());
-    }
-}
-
-/// Evolution manager with full pipeline support.
-/// Per Architecture §26.20 (Evolution Manager).
-#[derive(Debug, Clone, Default)]
-pub struct FullEvolutionManager {
-    /// Active improvement candidates.
-    pub candidates: Vec<ImprovementCandidate>,
-    /// Evolution ladder stage.
-    pub ladder_stage: EvolutionLadder,
-    /// Pipeline stage.
-    pub pipeline_stage: ImprovementPipeline,
-    /// Skill evolution records.
-    pub skill_evolutions: Vec<SkillEvolutionRecord>,
-    /// Workflow evolution records.
-    pub workflow_evolutions: Vec<WorkflowEvolutionRecord>,
-    /// Memory evolution records.
-    pub memory_evolutions: Vec<MemoryEvolutionRecord>,
-    /// Graph evolution records.
-    pub graph_evolutions: Vec<GraphEvolutionRecord>,
-    /// Architecture evolution records.
-    pub architecture_evolutions: Vec<ArchitectureEvolutionRecord>,
-    /// Evolution memory records.
-    pub evolution_memory: Vec<EvolutionMemoryRecord>,
-    /// Controlled experiments.
-    pub experiments: Vec<ControlledExperiment>,
-    /// History.
-    pub history: Vec<String>,
-}
-
-impl FullEvolutionManager {
-    /// Create a new full evolution manager.
-    pub fn new() -> Self {
-        Self {
-            ladder_stage: EvolutionLadder::Learning,
-            pipeline_stage: ImprovementPipeline::Observation,
-            ..Default::default()
-        }
-    }
-
-    /// Propose a new improvement candidate.
-    pub fn propose(&mut self, observation: &str, hypothesis: &str) -> String {
-        let candidate = ImprovementCandidate::new(observation, hypothesis);
-        let id = candidate.id.clone();
-        self.candidates.push(candidate);
-        self.history.push(format!("Candidate proposed: {}", id));
-        id
-    }
-
-    /// Evaluate a candidate with full pipeline.
-    pub fn evaluate_full(&mut self, candidate_id: &str, confidence: f32) -> Option<String> {
-        for candidate in &mut self.candidates {
-            if candidate.id == candidate_id {
-                candidate.set_confidence(confidence);
-                if confidence >= 0.9 {
-                    candidate.set_status("accepted");
-                    self.history.push(format!(
-                        "Candidate accepted (full pipeline): {}",
-                        candidate_id
-                    ));
-                    // Advance pipeline
-                    self.pipeline_stage = ImprovementPipeline::Consolidation;
-                    return Some("accepted".to_string());
-                } else if confidence < 0.3 {
-                    candidate.set_status("rejected");
-                    self.history.push(format!(
-                        "Candidate rejected (full pipeline): {}",
-                        candidate_id
-                    ));
-                    return Some("rejected".to_string());
-                } else {
-                    candidate.set_status("testing");
-                    self.history.push(format!(
-                        "Candidate testing (full pipeline): {}",
-                        candidate_id
-                    ));
-                    self.pipeline_stage = ImprovementPipeline::Experimentation;
-                    return Some("testing".to_string());
-                }
-            }
-        }
-        None
-    }
-
-    /// Run the full evolution loop.
-    pub fn run_full_evolution(
-        &mut self,
-        experiences: &[crate::common::data_contracts::experience_record::ExperienceRecord],
-    ) -> Vec<crate::common::data_contracts::learning_update::LearningUpdate> {
-        let count = experiences.len();
-        tracing::debug!(experience_count = count, "Full evolution loop running");
-        self.history
-            .push(format!("Full evolution loop: {} experiences", count));
-        Vec::new()
-    }
-
-    /// Get all candidates.
-    pub fn get_candidates(&self) -> Vec<ImprovementCandidate> {
-        self.candidates.clone()
-    }
-
-    /// Get history.
-    pub fn get_history(&self) -> Vec<String> {
-        self.history.clone()
-    }
-
-    /// Get ladder stage.
-    pub fn ladder_stage(&self) -> EvolutionLadder {
-        self.ladder_stage.clone()
-    }
-
-    /// Get pipeline stage.
-    pub fn pipeline_stage(&self) -> ImprovementPipeline {
-        self.pipeline_stage.clone()
-    }
-
-    /// Record a skill evolution.
-    pub fn record_skill_evolution(&mut self, record: SkillEvolutionRecord) {
-        self.skill_evolutions.push(record);
-    }
-
-    /// Record a workflow evolution.
-    pub fn record_workflow_evolution(&mut self, record: WorkflowEvolutionRecord) {
-        self.workflow_evolutions.push(record);
-    }
-
-    /// Record a memory evolution.
-    pub fn record_memory_evolution(&mut self, record: MemoryEvolutionRecord) {
-        self.memory_evolutions.push(record);
-    }
-
-    /// Record a graph evolution.
-    pub fn record_graph_evolution(&mut self, record: GraphEvolutionRecord) {
-        self.graph_evolutions.push(record);
-    }
-
-    /// Record an architecture evolution.
-    pub fn record_architecture_evolution(&mut self, record: ArchitectureEvolutionRecord) {
-        self.architecture_evolutions.push(record);
-    }
-
-    /// Record an evolution memory entry.
-    pub fn record_evolution_memory(&mut self, record: EvolutionMemoryRecord) {
-        self.evolution_memory.push(record);
-    }
-
-    /// Record a controlled experiment.
-    pub fn record_experiment(&mut self, experiment: ControlledExperiment) {
-        self.experiments.push(experiment);
-    }
-
-    /// Get skill evolution count.
-    pub fn skill_evolution_count(&self) -> usize {
-        self.skill_evolutions.len()
-    }
-
-    /// Get workflow evolution count.
-    pub fn workflow_evolution_count(&self) -> usize {
-        self.workflow_evolutions.len()
-    }
-
-    /// Get memory evolution count.
-    pub fn memory_evolution_count(&self) -> usize {
-        self.memory_evolutions.len()
-    }
-
-    /// Get graph evolution count.
-    pub fn graph_evolution_count(&self) -> usize {
-        self.graph_evolutions.len()
-    }
-
-    /// Get architecture evolution count.
-    pub fn architecture_evolution_count(&self) -> usize {
-        self.architecture_evolutions.len()
-    }
-
-    /// Get evolution memory count.
-    pub fn evolution_memory_count(&self) -> usize {
-        self.evolution_memory.len()
-    }
-
-    /// Get experiment count.
-    pub fn experiment_count(&self) -> usize {
-        self.experiments.len()
-    }
-}
-
-/// Active reference to full evolution contracts.
-/// Evolution manager tracks improvement candidates and their lifecycle.
-#[derive(Debug, Clone, Default)]
-pub struct EvolutionManager {
-    /// Pending improvement candidates.
-    pub candidates: Vec<ImprovementCandidate>,
-    /// History of evolution events.
-    pub history: Vec<String>,
-}
-
-impl EvolutionManager {
-    /// Create a new manager.
-    pub fn new() -> Self {
-        Self {
-            candidates: Vec::new(),
-            history: Vec::new(),
-        }
-    }
-
-    /// Propose a new improvement candidate.
-    pub fn propose_candidate(&mut self, observation: &str, hypothesis: &str) -> String {
-        let candidate = ImprovementCandidate::new(observation, hypothesis);
-        let id = candidate.id.clone();
-        self.candidates.push(candidate);
-        self.history.push(format!("Candidate proposed: {}", id));
-        id
-    }
-
-    /// Evaluate candidates and return sorted list.
-    pub fn evaluate_candidates(&self) -> Vec<&ImprovementCandidate> {
-        let mut evaluated: Vec<&ImprovementCandidate> = self.candidates.iter().collect();
-        evaluated.sort_by(|a, b| {
-            b.confidence
-                .partial_cmp(&a.confidence)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        evaluated
-    }
-
-    /// Accept a candidate and record in history.
-    pub fn accept_candidate(&mut self, id: &str) -> bool {
-        if let Some(candidate) = self.candidates.iter_mut().find(|c| c.id == id) {
-            candidate.set_status("accepted");
-            self.history.push(format!("Candidate accepted: {}", id));
-            true
+    // Analyze each context group for patterns
+    for (context, group_exps) in &context_groups {
+        let success_count = group_exps.iter().filter(|e| e.success).count();
+        let total_failure_count = group_exps.len() - success_count;
+        let success_rate = if group_exps.is_empty() {
+            0.0
         } else {
-            false
+            success_count as f64 / group_exps.len() as f64
+        };
+
+        // Generate learning updates based on pattern analysis
+        updates.extend(generate_success_updates(context, group_exps, success_rate));
+        updates.extend(generate_failure_updates(
+            context,
+            group_exps,
+            total_failure_count,
+        ));
+        updates.extend(generate_efficiency_updates(context, group_exps));
+        updates.extend(generate_confidence_updates(
+            context,
+            group_exps,
+            success_rate,
+        ));
+    }
+
+    // Generate general learning updates
+    let total_success = experiences.iter().filter(|e| e.success).count();
+    let total_failure_count = experiences.len() - total_success;
+    let overall_success_rate = if experiences.is_empty() {
+        0.0
+    } else {
+        total_success as f64 / experiences.len() as f64
+    };
+
+    if overall_success_rate > 0.7 {
+        updates.push(learning_update(
+            crate::common::data_contracts::learning_update::LearningAction::StrengthenRelationship,
+            "system",
+            "overall_success",
+            &format!(
+                "High overall success rate: {:.1}%",
+                overall_success_rate * 100.0
+            ),
+        ));
+    } else if overall_success_rate < 0.3 {
+        updates.push(learning_update(
+            crate::common::data_contracts::learning_update::LearningAction::RefineWorkflow,
+            "system",
+            "overall_failure",
+            &format!(
+                "Low overall success rate: {:.1}%, {} failures detected, workflow refinement needed",
+                overall_success_rate * 100.0,
+                total_failure_count
+            ),
+        ));
+    }
+
+    tracing::debug!(update_count = updates.len(), "Evolution loop complete");
+
+    updates
+}
+
+/// Generate learning updates for successful experiences.
+fn generate_success_updates(
+    context: &str,
+    experiences: &[&crate::common::data_contracts::experience_record::ExperienceRecord],
+    success_rate: f64,
+) -> Vec<crate::common::data_contracts::learning_update::LearningUpdate> {
+    let mut updates = Vec::new();
+
+    // Strengthen successful strategies
+    updates.push(learning_update(
+        crate::common::data_contracts::learning_update::LearningAction::StrengthenRelationship,
+        "context",
+        context,
+        &format!(
+            "Successful pattern in context '{}', success rate: {:.1}%",
+            context,
+            success_rate * 100.0
+        ),
+    ));
+
+    // Archive successful lessons
+    for exp in experiences {
+        for lesson in &exp.lessons_learned {
+            updates.push(learning_update(
+                crate::common::data_contracts::learning_update::LearningAction::CreateMemory,
+                "lesson",
+                &format!("lesson_{}", exp.id),
+                &format!("Successful lesson from context '{}': {}", context, lesson),
+            ));
         }
     }
 
-    /// Reject a candidate and record in history.
-    pub fn reject_candidate(&mut self, id: &str) -> bool {
-        if let Some(candidate) = self.candidates.iter_mut().find(|c| c.id == id) {
-            candidate.set_status("rejected");
-            self.history.push(format!("Candidate rejected: {}", id));
-            true
-        } else {
-            false
-        }
-    }
+    updates
+}
 
-    /// Get history of evolution events.
-    pub fn get_history(&self) -> Vec<String> {
-        self.history.clone()
-    }
+/// Generate learning updates for failed experiences.
+fn generate_failure_updates(
+    context: &str,
+    experience_list: &[&crate::common::data_contracts::experience_record::ExperienceRecord],
+    failure_count: usize,
+) -> Vec<crate::common::data_contracts::learning_update::LearningUpdate> {
+    let mut updates = Vec::new();
 
-    /// Get pending candidates sorted by confidence.
-    pub fn pending_candidates(&self) -> Vec<&ImprovementCandidate> {
-        self.candidates
+    if failure_count > 0 {
+        // Use experience_list to get the first failure's goal for context
+        let first_failure = experience_list
             .iter()
-            .filter(|c| c.status == "proposed")
-            .collect()
+            .find(|e| !e.success)
+            .map(|e| e.goal.as_str())
+            .unwrap_or("unknown");
+
+        updates.push(learning_update(
+            crate::common::data_contracts::learning_update::LearningAction::WeakenRelationship,
+            "context",
+            context,
+            &format!(
+                "Failed pattern in context '{}', {} failures detected, goal: '{}'",
+                context, failure_count, first_failure
+            ),
+        ));
+
+        // Recommend workflow refinement for repeated failures
+        if failure_count >= 2 {
+            updates.push(learning_update(
+                crate::common::data_contracts::learning_update::LearningAction::RefineWorkflow,
+                "workflow",
+                &format!("workflow_{}", context),
+                &format!(
+                    "Repeated failures in context '{}', workflow refinement recommended",
+                    context
+                ),
+            ));
+        }
     }
+
+    updates
+}
+
+/// Generate learning updates based on execution efficiency.
+fn generate_efficiency_updates(
+    context: &str,
+    experiences: &[&crate::common::data_contracts::experience_record::ExperienceRecord],
+) -> Vec<crate::common::data_contracts::learning_update::LearningUpdate> {
+    let mut updates = Vec::new();
+
+    // Calculate average execution time
+    let total_time: u64 = experiences.iter().map(|e| e.execution_time_ms).sum();
+    let avg_time = if experiences.is_empty() {
+        0
+    } else {
+        total_time / experiences.len() as u64
+    };
+
+    // Fast execution suggests good performance
+    if avg_time < 100 {
+        updates.push(learning_update(
+            crate::common::data_contracts::learning_update::LearningAction::StrengthenRelationship,
+            "efficiency",
+            context,
+            &format!(
+                "Fast average execution ({:.0}ms) in context '{}'",
+                avg_time as f64, context
+            ),
+        ));
+    } else if avg_time > 1000 {
+        updates.push(learning_update(
+            crate::common::data_contracts::learning_update::LearningAction::RefineWorkflow,
+            "performance",
+            context,
+            &format!(
+                "Slow average execution ({:.0}ms) in context '{}', optimization needed",
+                avg_time as f64, context
+            ),
+        ));
+    }
+
+    updates
+}
+
+/// Generate learning updates based on confidence changes.
+fn generate_confidence_updates(
+    context: &str,
+    experiences: &[&crate::common::data_contracts::experience_record::ExperienceRecord],
+    success_rate: f64,
+) -> Vec<crate::common::data_contracts::learning_update::LearningUpdate> {
+    let mut updates = Vec::new();
+
+    // Calculate average confidence change
+    let total_confidence: f32 = experiences.iter().map(|e| e.confidence_change).sum();
+    let avg_confidence = if experiences.is_empty() {
+        0.0
+    } else {
+        total_confidence / experiences.len() as f32
+    };
+
+    // Positive confidence change suggests learning
+    if avg_confidence > 0.1 {
+        updates.push(learning_update(
+            crate::common::data_contracts::learning_update::LearningAction::UpdateConfidence,
+            "confidence",
+            context,
+            &format!(
+                "Positive confidence growth ({:.2}) in context '{}', success rate: {:.1}%",
+                avg_confidence,
+                context,
+                success_rate * 100.0
+            ),
+        ));
+    }
+
+    updates
+}
+
+/// Create a LearningUpdate with standard metadata.
+fn learning_update(
+    action: crate::common::data_contracts::learning_update::LearningAction,
+    target_kind: &str,
+    target_id: &str,
+    reason: &str,
+) -> crate::common::data_contracts::learning_update::LearningUpdate {
+    crate::common::data_contracts::learning_update::LearningUpdate::new(
+        action,
+        target_kind,
+        target_id,
+        reason,
+    )
 }

@@ -6,7 +6,6 @@ use crate::common::data_contracts::plan_contract::{Plan, PlanStep};
 use crate::database::models::MemoryCard;
 
 /// Active reference to adapter contracts.
-
 /// Convert a legacy memory item (`MemoryItem` from `src/memory/types.rs`)
 /// into the canonical `MemoryRecord` contract.
 ///
@@ -17,7 +16,7 @@ pub fn memory_record_from_legacy(m: &crate::memory::types::MemoryItem) -> Memory
         id: m.id,
         memory_type: m.memory_type.to_string(),
         kind: MemoryKind::Working,
-        title: String::new(),
+        title: m.title.clone().unwrap_or_default(),
         content: m.content.clone(),
         summary: String::new(),
         embedding: None,
@@ -57,25 +56,26 @@ pub fn memory_record_from_card(card: &MemoryCard) -> MemoryRecord {
         crate::database::models::MemoryType::Event => "observation".to_string(),
         crate::database::models::MemoryType::Encounter => "observation".to_string(),
         crate::database::models::MemoryType::Experience => "experience".to_string(),
+        crate::database::models::MemoryType::Concept => "knowledge".to_string(),
     };
 
     let kind = match card.layer {
-        crate::database::models::MemoryLayer::Working => MemoryKind::Working,
-        crate::database::models::MemoryLayer::ShortTerm => MemoryKind::Candidate,
-        crate::database::models::MemoryLayer::LongTerm => MemoryKind::Permanent,
-        crate::database::models::MemoryLayer::Semantic => MemoryKind::Accepted,
-        crate::database::models::MemoryLayer::Episodic => MemoryKind::Permanent,
-        crate::database::models::MemoryLayer::Procedural => MemoryKind::Accepted,
-        crate::database::models::MemoryLayer::Graph => MemoryKind::Permanent,
-        crate::database::models::MemoryLayer::Index => MemoryKind::Accepted,
-        crate::database::models::MemoryLayer::Archive => MemoryKind::Archived,
+        crate::memory::types::MemoryLayer::Working => MemoryKind::Working,
+        crate::memory::types::MemoryLayer::ShortTerm => MemoryKind::Candidate,
+        crate::memory::types::MemoryLayer::LongTerm => MemoryKind::Permanent,
+        crate::memory::types::MemoryLayer::Semantic => MemoryKind::Accepted,
+        crate::memory::types::MemoryLayer::Episodic => MemoryKind::Permanent,
+        crate::memory::types::MemoryLayer::Procedural => MemoryKind::Accepted,
+        crate::memory::types::MemoryLayer::Graph => MemoryKind::Permanent,
+        crate::memory::types::MemoryLayer::Index => MemoryKind::Accepted,
+        crate::memory::types::MemoryLayer::Archive => MemoryKind::Archived,
     };
 
     MemoryRecord {
         id: card.id,
         memory_type: memory_type_str,
         kind,
-        title: String::new(),
+        title: card.title.clone().unwrap_or_default(),
         content: card.content.clone(),
         summary: String::new(),
         embedding: None,
@@ -141,12 +141,12 @@ pub fn experience_record_from_legacy(
     }
 }
 
-/// Convert a legacy planner `Plan` (`Plan` from `src/planner/engine/types.rs`)
+/// Convert a legacy planner `Plan` (`Plan` from `src/planning/engine/types.rs`)
 /// into the canonical `Plan` contract.
 ///
 /// Each `PlanStep` is mapped 1:1; `dependencies` become `params` when present,
 /// and provenance carries the original plan UUID.
-pub fn plan_from_legacy(p: &crate::planner::engine::types::Plan) -> Plan {
+pub fn plan_from_legacy(p: &crate::planning::engine::types::Plan) -> Plan {
     Plan {
         metadata: crate::common::data_contracts::metadata::Metadata {
             version: crate::common::data_contracts::version::CONTRACT_VERSION.to_string(),

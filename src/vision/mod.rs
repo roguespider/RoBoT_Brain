@@ -4,20 +4,16 @@
 //! OCR, object detection, and scene analysis. Vision model execution
 //! delegates to the AI Runtime when the `audio` feature is enabled.
 
-/// Image format.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ImageFormat {
-    /// PNG image.
-    Png,
-    /// JPEG image.
-    Jpeg,
-    /// BMP image.
-    Bmp,
-    /// TIFF image.
-    Tiff,
-    /// WebP image.
-    WebP,
-}
+pub mod image_loader;
+pub mod object_detection;
+pub mod ocr;
+pub mod pipeline;
+pub mod preprocessing;
+pub mod scene_analysis;
+pub mod screenshot;
+
+pub use image_loader::{ImageBuffer, ImageFormat};
+pub use preprocessing::{ImagePreprocessor, ImageResizeOptions};
 
 /// Image dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +23,11 @@ pub struct ImageDimensions {
     /// Height in pixels.
     pub height: u32,
 }
+
+// Re-export for backward compatibility with existing code that imports via
+// `crate::ImageDimensions`, `crate::ImageFormat`, etc.
+pub use image_loader::ImageBuffer as ImageDataCompat;
+pub use image_loader::ImageFormat as ImageFormatCompat;
 
 /// Vision device for vision processing.
 #[derive(Debug, Clone)]

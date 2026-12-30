@@ -88,7 +88,9 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 # tracing-subscriber: Composable handlers for the tracing crate
 # "env-filter" allows log level configuration via RUST_LOG environment variable
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# "json" enables structured JSON rendering (ROBOT_LOG_JSON=1, Architecture
+# Chapter 31 "Logging Infrastructure")
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # ============== Error Handling ==============
 # anyhow: Flexible error handling with anyhow::Result<T> and anyhow::Error
@@ -113,7 +115,7 @@ libloading = "0.8"
 
 # ============== Database ==============
 # rusqlite: SQLite database driver for Rust
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.31", features = ["bundled", "backup"] }
 
 # ============== Archive/Compression ==============
 # flate2: DEFLATE compression/decompression
@@ -139,6 +141,16 @@ schemars = "1.0"
 # lazy_static: Macro for lazy static initialization
 lazy_static = "1.5"
 
+# ============== Error Handling ==============
+# thiserror: Compile-time error type derivation with Display and Error impls
+# Used for domain-specific error enums (BlobError, FileStoreError, etc.)
+thiserror = "2"
+
+# ============== System Information ==============
+# sysinfo: Cross-platform system information (memory, CPU, GPU probes)
+# Referenced in robot_architecture for hardware profiling
+sysinfo = "0.33"
+
 # ============== Windows-Specific ==============
 # windows-sys: Raw FFI bindings to Windows API
 # Required for attaching to parent console on Windows (Zed Editor compatibility)
@@ -154,3 +166,8 @@ opt-level = 3        # Maximum optimization (-C opt-level=3)
 lto = true           # Link-Time Optimization for better cross-crate inlining
 codegen-units = 1    # Single codegen unit for maximum optimization (slower compile)
 strip = true         # Strip symbols from binary (smaller binary size)
+
+# ============== Development ==============
+# tempfile: Temporary file/directory creation for tests
+[dev-dependencies]
+tempfile = "3"

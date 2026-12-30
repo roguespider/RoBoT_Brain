@@ -167,7 +167,24 @@ pub struct Experience {
 }
 
 impl Experience {
-    /// Create a new uncommitted experience with observation origins
+    /// Create a new uncommitted experience with observation origins.
+    ///
+    /// §15 contract fields `initial_assumptions` (T10.2) and `corrections`
+    /// (T10.8) start empty here and are populated immediately after
+    /// construction by their real producers:
+    /// - the loop's record_experience derives them from the goal's stated
+    ///   expectations/preconditions and the post-task evaluation's recorded
+    ///   corrections (scheduler/cooboploop/loop_runner_engine/experience);
+    /// - execution_result_to_experience sources assumptions from the planner's
+    ///   expected results and corrections from the learning engine's confidence
+    ///   adjustment (execution/mod.rs);
+    /// - the learning skill exposes caller-supplied "assumptions"/"corrections"
+    ///   parameters (execution/skills/executor.rs);
+    /// - record_research derives its research premise from the query and mode
+    ///   (experience/mod.rs).
+    ///
+    /// Producers must fill these fields before the experience is committed or
+    /// persisted; the storage layout does not round-trip them.
     pub fn new(
         title: String,
         description: String,

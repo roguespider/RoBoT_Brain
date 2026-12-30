@@ -60,6 +60,19 @@ pub enum WorkerPriority {
     Scheduled(i64),
 }
 
+impl WorkerPriority {
+    /// Return priority label (mirrors [`WorkerType::label`]) so coordination
+    /// records store a stable string rather than a Debug rendering.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Immediate => "immediate",
+            Self::Normal => "normal",
+            Self::Low => "low",
+            Self::Scheduled(_) => "scheduled",
+        }
+    }
+}
+
 /// A background worker task.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkerTask {

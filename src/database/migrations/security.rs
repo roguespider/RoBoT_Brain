@@ -28,6 +28,7 @@ fn migration_019_security_tables(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_security_audits_action ON security_audits(action);
         CREATE INDEX IF NOT EXISTS idx_security_audits_timestamp ON security_audits(timestamp);
 
+        -- Live writer: src/security/mod.rs:194 (save_capability_grant_to_db)
         CREATE TABLE IF NOT EXISTS capability_grants (
             id TEXT PRIMARY KEY,
             actor_id TEXT NOT NULL,

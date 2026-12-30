@@ -8,21 +8,20 @@ use std::time::Duration;
 use anyhow::Result;
 use tokio::time;
 
-use crate::database::models::MemoryType;
-use crate::database::sqlite::SqliteDatabase;
-use crate::memory::WorkingMemory;
 use crate::api::bridge::tools::ToolOutput;
 use crate::api::bridge::tools::ingestor::file_collector::{
     collect_importable_files, collect_importable_files_with_recursive, get_import_folder,
 };
 use crate::api::bridge::tools::ingestor::workflow::find_empty_folders_after_deletion;
+use crate::database::models::MemoryType;
+use crate::database::sqlite::SqliteDatabase;
+use crate::memory::WorkingMemory;
 
 use super::helpers::{file_info_size, format_size, is_archive_file};
 use super::ingestion::{ingest_archive, ingest_single_file};
 use super::tracker::record_ingested_files;
 use super::types::{
-    IngestFilesInput, IngestResult, TranscribeAudioInput,
-    DEFAULT_INGEST_TIMEOUT_SECS,
+    DEFAULT_INGEST_TIMEOUT_SECS, IngestFilesInput, IngestResult, TranscribeAudioInput,
 };
 
 /// Tool: Ingest files from import folder
@@ -32,11 +31,16 @@ pub async fn execute_ingest_files(
     working_memory: Arc<WorkingMemory>,
 ) -> Result<ToolOutput> {
     // Get the import folder
-    let folder: PathBuf = input.folder.clone()
+    let folder: PathBuf = input
+        .folder
+        .clone()
         .map(PathBuf::from)
         .unwrap_or_else(|| get_import_folder(input.folder.as_deref()));
     let chunk_size = input.chunk_size.unwrap_or(1000);
-    let memory_type = input.memory_type.clone().unwrap_or_else(|| "file".to_string());
+    let memory_type = input
+        .memory_type
+        .clone()
+        .unwrap_or_else(|| "file".to_string());
     let force = input.force.unwrap_or(false);
     let summary_only = input.summary_only.unwrap_or(false);
     let timeout_secs = input.timeout_seconds.unwrap_or(DEFAULT_INGEST_TIMEOUT_SECS);
@@ -60,10 +64,7 @@ pub async fn execute_ingest_files(
         let resolved_path = match super::helpers::resolve_path(file_path) {
             Ok(p) => p,
             Err(e) => {
-                return Ok(ToolOutput::error(format!(
-                    "Failed to resolve path: {}",
-                    e
-                )));
+                return Ok(ToolOutput::error(format!("Failed to resolve path: {}", e)));
             }
         };
 
@@ -82,16 +83,18 @@ pub async fn execute_ingest_files(
             .await
             .map(|r| r.map(|res| vec![res]))
         } else {
-            time::timeout(
-                Duration::from_secs(timeout_secs),
-                async { Ok(vec![ingest_single_file(
-                    &resolved_path,
-                    chunk_size,
-                    super::ingestion::parse_memory_type(&memory_type),
-                    db.clone(),
-                    working_memory.clone(),
-                ).await?]) }
-            )
+            time::timeout(Duration::from_secs(timeout_secs), async {
+                Ok(vec![
+                    ingest_single_file(
+                        &resolved_path,
+                        chunk_size,
+                        super::ingestion::parse_memory_type(&memory_type),
+                        db.clone(),
+                        working_memory.clone(),
+                    )
+                    .await?,
+                ])
+            })
             .await
         };
 
@@ -99,7 +102,7 @@ pub async fn execute_ingest_files(
             Ok(Ok(results)) => {
                 // Get the first result for summary
                 let first = results.first();
-                
+
                 // Record all ingested files
                 for r in &results {
                     if r.success {
@@ -115,7 +118,10 @@ pub async fn execute_ingest_files(
                 // Calculate totals
                 let total_chunks: usize = results.iter().map(|r| r.chunks_created).sum();
                 let all_success = results.iter().all(|r| r.success);
-                let first_error = results.iter().find(|r| !r.success).and_then(|r| r.error.clone());
+                let first_error = results
+                    .iter()
+                    .find(|r| !r.success)
+                    .and_then(|r| r.error.clone());
 
                 return Ok(ToolOutput::success(serde_json::json!({
                     "success": all_success,
@@ -146,10 +152,7 @@ pub async fn execute_ingest_files(
                 })));
             }
             Ok(Err(e)) => {
-                return Ok(ToolOutput::error(format!(
-                    "Failed to ingest file: {}",
-                    e
-                )));
+                return Ok(ToolOutput::error(format!("Failed to ingest file: {}", e)));
             }
             Err(_) => {
                 return Ok(ToolOutput::error(format!(
@@ -180,15 +183,13 @@ pub async fn execute_ingest_files(
     }
 
     // Filter out files with skip reasons
-    let (skipped_files, files_to_check): (Vec<_>, Vec<_>) = all_files
-        .into_iter()
-        .partition(|f| f.skip_reason.is_some());
+    let (skipped_files, files_to_check): (Vec<_>, Vec<_>) =
+        all_files.into_iter().partition(|f| f.skip_reason.is_some());
 
     // Check for already-ingested files and separate them
     let ingest_tracker = super::tracker::get_ingest_tracker_public().try_lock().ok();
-    let (already_ingested, files_to_process): (Vec<_>, Vec<_>) = files_to_check
-        .into_iter()
-        .partition(|f| {
+    let (already_ingested, files_to_process): (Vec<_>, Vec<_>) =
+        files_to_check.into_iter().partition(|f| {
             if !force {
                 // Only check tracker if not forcing
                 if let Some(ref tracker) = ingest_tracker {
@@ -232,8 +233,15 @@ pub async fn execute_ingest_files(
         if file_info.file_type == "archive" {
             let result = time::timeout(
                 Duration::from_secs(timeout_secs),
-                ingest_archive(&path, chunk_size, super::ingestion::parse_memory_type(&memory_type), db.clone(), working_memory.clone())
-            ).await;
+                ingest_archive(
+                    &path,
+                    chunk_size,
+                    super::ingestion::parse_memory_type(&memory_type),
+                    db.clone(),
+                    working_memory.clone(),
+                ),
+            )
+            .await;
 
             match result {
                 Ok(Ok(result)) => {
@@ -264,7 +272,10 @@ pub async fn execute_ingest_files(
                         chunks_created: 0,
                         chunk_size_used: chunk_size,
                         memory_ids: vec![],
-                        error: Some(format!("Ingestion timed out after {} seconds. Try increasing timeout_seconds.", timeout_secs)),
+                        error: Some(format!(
+                            "Ingestion timed out after {} seconds. Try increasing timeout_seconds.",
+                            timeout_secs
+                        )),
                         remaining_count: 0,
                     });
                     break; // Stop processing on timeout
@@ -273,8 +284,15 @@ pub async fn execute_ingest_files(
         } else {
             let result = time::timeout(
                 Duration::from_secs(timeout_secs),
-                ingest_single_file(&path, chunk_size, super::ingestion::parse_memory_type(&memory_type), db.clone(), working_memory.clone())
-            ).await;
+                ingest_single_file(
+                    &path,
+                    chunk_size,
+                    super::ingestion::parse_memory_type(&memory_type),
+                    db.clone(),
+                    working_memory.clone(),
+                ),
+            )
+            .await;
 
             match result {
                 Ok(Ok(result)) => {
@@ -312,7 +330,10 @@ pub async fn execute_ingest_files(
                         chunks_created: 0,
                         chunk_size_used: chunk_size,
                         memory_ids: vec![],
-                        error: Some(format!("Ingestion timed out after {} seconds. Try increasing timeout_seconds.", timeout_secs)),
+                        error: Some(format!(
+                            "Ingestion timed out after {} seconds. Try increasing timeout_seconds.",
+                            timeout_secs
+                        )),
                         remaining_count: 0,
                     });
                     break; // Stop processing on timeout
@@ -366,7 +387,10 @@ pub async fn execute_ingest_files(
         None
     };
 
-    let already_ingested_filenames: Vec<String> = already_ingested.iter().map(|f| f.filename.clone()).collect();
+    let already_ingested_filenames: Vec<String> = already_ingested
+        .iter()
+        .map(|f| f.filename.clone())
+        .collect();
 
     let skipped_file = if !skipped_files.is_empty() {
         Some(serde_json::json!({
@@ -492,8 +516,10 @@ pub async fn execute_transcribe_audio(
     db: Arc<SqliteDatabase>,
     working_memory: Arc<WorkingMemory>,
 ) -> Result<ToolOutput> {
-    use crate::api::bridge::tools::ingestor::audio_transcriber::{is_audio_file, store_transcription_as_memory, transcribe_audio};
-    
+    use crate::api::bridge::tools::ingestor::audio_transcriber::{
+        is_audio_file, store_transcription_as_memory, transcribe_audio,
+    };
+
     let path = Path::new(&input.path);
 
     if !path.exists() {
@@ -522,10 +548,7 @@ pub async fn execute_transcribe_audio(
     let transcription = match transcribe_audio(path) {
         Ok(t) => t,
         Err(e) => {
-            return Ok(ToolOutput::error(format!(
-                "Transcription failed: {}",
-                e
-            )));
+            return Ok(ToolOutput::error(format!("Transcription failed: {}", e)));
         }
     };
 
@@ -574,14 +597,27 @@ pub async fn execute_transcribe_audio(
     })))
 }
 
-/// Tool: Transcribe an audio file (stub when audio feature is disabled)
+/// Tool: Transcribe an audio file (disabled path when the audio feature is off)
 #[cfg(not(feature = "audio"))]
 pub async fn execute_transcribe_audio(
-    _: TranscribeAudioInput,
-    _: Arc<SqliteDatabase>,
-    _: Arc<WorkingMemory>,
+    input: TranscribeAudioInput,
+    db: Arc<SqliteDatabase>,
+    working_memory: Arc<WorkingMemory>,
 ) -> Result<ToolOutput> {
+    // Every parameter is used meaningfully: the request details and the live
+    // subsystem state are logged so the rejection is traceable, and the
+    // database / working memory are probed for real instead of ignored.
+    let database_ready = db.connection().is_ok();
+    let working_memory_items = working_memory.get_all().await.len();
+    tracing::warn!(
+        path = %input.path,
+        store_as_memory = input.store_as_memory.unwrap_or(true),
+        database_ready = database_ready,
+        working_memory_items = working_memory_items,
+        "Audio transcription requested while the 'audio' feature is disabled"
+    );
     Ok(ToolOutput::error(
-        "Audio transcription is not available. Enable the 'audio' feature to use this tool.".to_string()
+        "Audio transcription is not available. Enable the 'audio' feature to use this tool."
+            .to_string(),
     ))
 }

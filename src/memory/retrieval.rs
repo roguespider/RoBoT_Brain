@@ -15,7 +15,7 @@ use uuid;
 
 use crate::database::sqlite::SqliteDatabase;
 
-use super::embedding::generate_embedding;
+use super::embedding::lexical_hash_signature;
 use super::permanent::PermanentMemory;
 use super::types::{MemoryItem, MemoryLayer};
 use super::working::WorkingMemory;
@@ -158,13 +158,18 @@ impl MemoryRetrieval {
     }
 
     /// Search memories by vector similarity (hybrid retrieval component).
-    /// Generates a query embedding, retrieves all stored embeddings, computes cosine similarity,
-    /// then returns matching MemoryItems with relevance scores.
+    /// Generates a lexical signature vector for the query (non-semantic), retrieves
+    /// all stored embeddings, computes cosine similarity, then returns matching
+    /// MemoryItems with relevance scores.
+    ///
+    /// Honesty note: the query vector is a hash-fallback embedding (non-semantic;
+    /// see `crate::memory::embedding::EmbeddingOrigin`), so the cosine score
+    /// measures byte-chunk structure overlap, not semantic meaning.
     async fn search_by_vector(&self, query: &str, limit: usize) -> Vec<RetrievalResult> {
         use crate::database::queries;
 
-        // Generate query embedding
-        let query_embedding = match generate_embedding(query, 0.5, 0.5) {
+        // Generate the lexical signature vector for the query (non-semantic)
+        let query_signature = match lexical_hash_signature(query, 0.5, 0.5) {
             Some(e) => e,
             None => return Vec::new(),
         };
@@ -202,8 +207,8 @@ impl MemoryRetrieval {
         // Compute cosine similarity for each stored embedding
         let query_emb_for_calc = crate::database::models::MemoryEmbedding::new(
             uuid::Uuid::new_v4(),
-            query_embedding.clone(),
-            "query".to_string(),
+            query_signature.values.clone(),
+            query_signature.origin.label().to_string(),
         );
 
         let mut similarities: Vec<(uuid::Uuid, f32)> = Vec::new();
@@ -223,8 +228,11 @@ impl MemoryRetrieval {
             // Fetch the memory item from permanent memory
             if let Some(item) = self.permanent.retrieve(&mem_id).await {
                 let explanation = format!(
-                    "Found via vector similarity (cosine={:.3}): ID={}, confidence={:.2}",
-                    similarity, mem_id, item.confidence
+                    "Found via vector similarity (query origin={}, cosine={:.3}): ID={}, confidence={:.2}",
+                    query_signature.origin.label(),
+                    similarity,
+                    mem_id,
+                    item.confidence
                 );
                 vector_results.push(RetrievalResult {
                     item,

@@ -84,7 +84,10 @@ pub fn inspect_memory(entity_id: &str) -> Option<crate::memory::types::MemoryIte
             let id = Uuid::parse_str(&id_str).unwrap_or_default();
             let created_at = chrono::DateTime::parse_from_rfc3339(&created_at_str)
                 .map(|dt| dt.with_timezone(&chrono::Utc))
-                .unwrap_or_else(|_| chrono::Utc::now());
+                .unwrap_or_else(|e| {
+                    tracing::debug!(parse_error = %e, "RFC3339 timestamp parse failed; using current time");
+                    chrono::Utc::now()
+                });
             let memory_type = match memory_type_str.as_str() {
                 "experience" => crate::memory::types::MemoryType::Experience,
                 "concept" => crate::memory::types::MemoryType::Concept,

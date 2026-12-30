@@ -53,6 +53,7 @@ pub mod planner;
 pub mod reflection;
 pub mod search;
 pub mod skills;
+pub mod testing;
 pub mod workflow;
 pub mod world_model;
 
@@ -73,6 +74,56 @@ impl Default for ToolRegistry {
 impl ToolRegistry {
     pub fn new() -> Self {
         Self { tools: Vec::new() }
+    }
+}
+
+/// Capability level of a tool, per the Architecture's capability-negotiation
+/// design (Tool Engine chapter; "Dynamic capability negotiation" is listed
+/// under Future Evolution).
+///
+/// Ported from the retired duplicate tool-engine tree during duplicate-code
+/// elimination: these negotiation semantics had no live equivalent, so the
+/// logic is preserved here rather than dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum CapabilityLevel {
+    /// Basic functionality only.
+    Basic,
+    /// Extended functionality (e.g., read + read_range).
+    Extended,
+    /// Full functionality (e.g., read + read_range + stream + metadata).
+    Full,
+}
+
+impl std::fmt::Display for CapabilityLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CapabilityLevel::Basic => write!(f, "basic"),
+            CapabilityLevel::Extended => write!(f, "extended"),
+            CapabilityLevel::Full => write!(f, "full"),
+        }
+    }
+}
+
+/// Negotiate a capability level between what a caller requests and what a tool
+/// provider exposes. The negotiated level is the minimum of the two, with an
+/// Extended or Full request requiring the provider to expose at least that
+/// level; returns None when the provider cannot satisfy the request.
+///
+/// Semantics ported one-to-one from the retired duplicate tool-engine registry
+/// (ToolContract::negotiate_capability) so the negotiation logic survives the
+/// duplicate-code elimination.
+pub fn negotiate_capability(
+    requested: CapabilityLevel,
+    available: CapabilityLevel,
+) -> Option<CapabilityLevel> {
+    match (requested, available) {
+        (CapabilityLevel::Basic, _) => Some(CapabilityLevel::Basic),
+        (CapabilityLevel::Extended, CapabilityLevel::Basic) => None,
+        (CapabilityLevel::Extended, _) => Some(CapabilityLevel::Extended),
+        (CapabilityLevel::Full, CapabilityLevel::Basic) => None,
+        (CapabilityLevel::Full, CapabilityLevel::Extended) => None,
+        (CapabilityLevel::Full, CapabilityLevel::Full) => Some(CapabilityLevel::Full),
     }
 }
 
@@ -150,6 +201,10 @@ pub fn register_tools() {
         developer_interface_tools.len()
     );
 
+    // Phase 13: Testing & Validation (Architecture Chapter 30)
+    let testing_tools = testing::definitions::all();
+    tracing::info!("Registered {} testing tools", testing_tools.len());
+
     // Collect all tools in pipeline order (Agent entry point first)
     let all_tools = agent_tools
         .into_iter()
@@ -165,6 +220,7 @@ pub fn register_tools() {
         .chain(skills_tools)
         .chain(ingestor_tools)
         .chain(cooboploop::definitions::all())
+        .chain(testing_tools)
         .chain(developer_interface_tools)
         .collect();
 

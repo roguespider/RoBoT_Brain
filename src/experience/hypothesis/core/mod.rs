@@ -11,3 +11,4 @@
 pub mod hypothesis;
 pub mod evidence;
 pub mod evaluator;
+pub mod lifecycle;

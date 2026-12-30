@@ -1,9 +1,16 @@
 //! Execution Graph — Action dependency graph (Architecture Chapter 12.7).
 //!
 //! Wiring: `execution/` -> `workflows/` -> `database/`
+//!
+//! Serde derives let the graph ride inside [`PlanningState::task_graph`
+//! (crate::planning::state)] for durable persistence — the spec shares one
+//! task graph between the Planning and Execution engines, so the graph type
+//! is not duplicated.
+
+use serde::{Deserialize, Serialize};
 
 /// A node in the execution graph representing an executable action.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ActionGraphNode {
     /// Node identifier.
     pub id: String,
@@ -40,7 +47,7 @@ impl ActionGraphNode {
 }
 
 /// The execution graph connects actions through dependencies.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExecutionGraph {
     /// Nodes in the graph.
     pub nodes: std::collections::HashMap<String, ActionGraphNode>,

@@ -160,29 +160,10 @@ pub enum InsightType {
     General,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub enum KnowledgeMaturity {
-    /// Newly discovered.
-    Emerging,
-
-    /// Early supporting evidence exists.
-    Developing,
-
-    /// Multiple independent confirmations.
-    Established,
-
-    /// Extensively validated over time.
-    Trusted,
-
-    /// Losing confidence but still retained.
-    Questioned,
-
-    /// Superseded by newer evidence.
-    Deprecated,
-
-    /// Proven false.
-    Rejected,
-}
+/// Re-exported from the experience types module so the reflection surface and
+/// the experience storage share ONE `KnowledgeMaturity` definition (the
+/// `types/maturity.rs` module is canonical; no duplicate enum shape exists).
+pub use crate::experience::types::maturity::KnowledgeMaturity;
 
 pub struct MaturityHistory {
     pub timestamp: DateTime<Utc>,
@@ -201,4 +182,3 @@ impl crate::experience::reflection::InsightProducer for Insight {
         out
     }
 }
-

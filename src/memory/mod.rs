@@ -13,64 +13,32 @@
 //! - Permanent Memory: Indexed, connected, confidence weighted, relationship aware
 use crate::memory::types::ResearchProvenance;
 
-pub mod archive;
-pub mod compression;
 pub mod confidence;
 pub mod consolidation;
 pub mod contradiction;
-pub mod coordinator;
-pub mod dedup;
 pub mod embedding;
-pub mod episodic;
-pub mod forgetting;
+pub mod graph;
 pub mod hierarchy;
-pub mod importance;
-pub mod index_cards;
-pub mod integrity;
 pub mod lifecycle;
 pub mod permanent;
 pub mod pipeline;
-pub mod procedural;
 pub mod promotion;
-pub mod ranking;
+pub mod prune;
 pub mod repository;
 pub mod retrieval;
-pub mod semantic;
-pub mod sensory_buffer;
-pub mod statistics;
-pub mod storage;
-pub mod summarize;
 pub mod types;
 pub mod working;
 
-pub use archive::ArchiveMemory;
-pub use compression::Compression;
 pub use confidence::ConfidenceSystem;
 pub use consolidation::MemoryConsolidator;
 pub use contradiction::{ContradictionDetector, check_new_item_contradictions, detect_and_resolve};
-pub use coordinator::Coordinator;
-pub use dedup::merge_duplicates;
-pub use embedding::generate_embedding;
-pub use episodic::EpisodicMemory;
-pub use forgetting::Forgetting;
+pub use embedding::lexical_hash_signature;
 pub use hierarchy::{MemoryHierarchy, restructure_hierarchy};
-pub use importance::Importance;
-pub use index_cards::IndexCards;
-pub use integrity::{check_integrity, compute_checksum, detect_duplicates, validate_schema};
 pub use lifecycle::{MemoryLifecycle, PromotionGate, can_promote, is_terminal};
 pub use permanent::PermanentMemory;
-pub use procedural::{ForgettingPolicy, ProceduralMemoryStore, ProceduralRecord};
-pub use ranking::rank_score;
-pub use ranking::ranked_search;
 pub use repository::MemoryRepository;
 pub use repository::SqliteMemoryRepository;
 pub use retrieval::MemoryRetrieval;
-pub use semantic::SemanticMemoryStore;
-pub use semantic::SemanticRecord;
-pub use sensory_buffer::SensoryBuffer;
-pub use statistics::Statistics;
-pub use storage::{BlobStore, GraphStore, SqliteStore, VectorStore};
-pub use summarize::summarize;
 pub use working::WorkingMemory;
 
 /// Build the memory item a validated research finding promotes to.
@@ -278,14 +246,6 @@ pub struct MemoryEngine {
     pub contradiction_detector: std::sync::Arc<ContradictionDetector>,
     /// Confidence tracking across domains (wrapped in Mutex for interior mutability).
     pub confidence_system: std::sync::Mutex<ConfidenceSystem>,
-    /// Deduplication helper.
-    pub dedup: fn(
-        Vec<crate::common::data_contracts::memory_record::MemoryRecord>,
-    ) -> Vec<crate::common::data_contracts::memory_record::MemoryRecord>,
-    /// Summarization helper.
-    pub summarize_fn: fn(
-        Vec<crate::common::data_contracts::memory_record::MemoryRecord>,
-    ) -> crate::common::data_contracts::memory_record::MemoryRecord,
     /// Memory consolidation (merge duplicates, summarize low-confidence).
     pub consolidator: crate::memory::consolidation::MemoryConsolidator,
 }
@@ -304,8 +264,6 @@ impl MemoryEngine {
             hierarchy: std::sync::Mutex::new(MemoryHierarchy::new()),
             contradiction_detector: std::sync::Arc::new(ContradictionDetector::new()),
             confidence_system: std::sync::Mutex::new(ConfidenceSystem::new()),
-            dedup: merge_duplicates,
-            summarize_fn: summarize,
             consolidator: crate::memory::consolidation::MemoryConsolidator::default_config(),
         };
 
@@ -342,20 +300,33 @@ impl MemoryEngine {
 
     /// Store a memory item through the full lifecycle:
     /// 1. Check for contradictions against existing memories
-    /// 2. Store in working memory
-    /// 3. Record confidence
+    /// 2. Resolve contradictions with confidence-weighted voting (Architecture
+    ///    §8.5): penalize losing items in the confidence system
+    /// 3. Store in working memory
+    /// 4. Record confidence
     pub async fn store(
         &self,
         item: crate::memory::types::MemoryItem,
     ) -> Result<String, crate::memory::types::MemoryError> {
-        // Check for contradictions
+        // Check for contradictions and act on them (Architecture §8.5):
+        // resolve by confidence-weighted voting, penalize the losing items,
+        // and record each resolution for explainability.
         let existing = self.permanent.get_all_active().await;
-        let contradictions = self.contradiction_detector.check_new_item(&item, &existing);
+        let mut contradictions = self.contradiction_detector.check_new_item(&item, &existing);
         if !contradictions.is_empty() {
+            let loser_ids = self.contradiction_detector.resolve_all(&mut contradictions);
+            if let Ok(mut confidence_system) = self.confidence_system.lock() {
+                for loser_id in &loser_ids {
+                    confidence_system.penalize(loser_id);
+                }
+            } else {
+                tracing::error!("Failed to lock confidence system for contradiction resolution");
+            }
             tracing::warn!(
                 item_id = %item.id,
                 contradiction_count = contradictions.len(),
-                "New memory item has contradictions with existing memories"
+                penalized_losers = ?loser_ids,
+                "New memory item has contradictions with existing memories; losers penalized per §8.5"
             );
         }
 
@@ -368,6 +339,38 @@ impl MemoryEngine {
             item.confidence,
             "memory_store",
         );
+        // Durable audit trail (spec Chapter 19): persist the assessment to
+        // the confidence_scores table before moving it into the in-memory
+        // confidence system. Best-effort: a persistence failure is logged,
+        // never fatal to the store path.
+        if let Some(database) = self.database.as_ref() {
+            match database.connection() {
+                Ok(conn) => {
+                    let evidence = if score.evidence.is_empty() {
+                        None
+                    } else {
+                        Some(score.evidence.join(","))
+                    };
+                    let item_id = item.id.to_string();
+                    if let Err(e) = crate::database::repositories::insert_confidence_score(
+                        &conn,
+                        score.domain.label(),
+                        f64::from(score.value),
+                        &score.source,
+                        evidence.as_deref(),
+                        Some(&item_id),
+                    ) {
+                        tracing::warn!("Failed to persist confidence score: {}", e);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Confidence score persistence skipped: database connection failed: {}",
+                        e
+                    );
+                }
+            }
+        }
         if let Ok(mut cs) = self.confidence_system.lock() {
             cs.record("memory_store", score);
         } else {

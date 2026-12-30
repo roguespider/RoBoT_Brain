@@ -1,6 +1,20 @@
-//! Learning patterns - Per Architecture §10.2 "Pattern recognition"
+//! Learning patterns - Per Architecture §10.2 "Pattern Discovery"
 //!
-//! Placeholder module for future pattern recognition features.
+//! Discovers patterns from accumulated experiences: repeated failures,
+//! successful workflows, tool reliability, planner performance, user
+//! correction frequency, and recurring bottlenecks.
+//!
+//! Provides `detect_patterns` for in-memory analysis and `insert_pattern` /
+//! `get_patterns` for persistent storage via the SQL database. Live callers:
+//! `task_pattern_learning` in `src/workers/maintenance_worker.rs` persists
+//! discovered patterns and reads the mature ones back; bootstrap LearningInit
+//! in `src/deployment/mod.rs` runs `detect_patterns` at startup.
+//!
+//! Architecture reference:
+//! - RoBoT Architecture v0.0.2.md, Pattern Discovery (lines 4653-4666)
+//! - RoBoT Architecture v0.0.2.md, Pattern Detection (lines 5030-5045)
+//! - RoBoT Architecture v0.0.2.md, Experience Database "Patterns" table
+//!   (lines 4786-4796)
 
 use serde::{Deserialize, Serialize};
 
@@ -18,27 +32,37 @@ pub fn group_by_context_signature(
 }
 
 /// Insert a pattern into the database.
+///
+/// Live caller: `task_pattern_learning` in
+/// `src/workers/maintenance_worker.rs` (scheduled PatternLearning task).
 pub fn insert_pattern(conn: &rusqlite::Connection, p: &Pattern) -> Result<(), rusqlite::Error> {
+    let actions_json = serde_json::to_string(&p.actions)
+        .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
     conn.execute(
-        "INSERT OR IGNORE INTO learning_patterns (id, signature, frequency, success_rate) VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![p.id, p.context_signature, p.frequency as i32, p.success_rate],
+        "INSERT OR REPLACE INTO learning_patterns (id, signature, frequency, success_rate, actions) VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![p.id, p.context_signature, p.frequency as i32, p.success_rate, actions_json],
     )?;
     Ok(())
 }
 
 /// Get patterns with a minimum success rate.
+///
+/// Live caller: `task_pattern_learning` in
+/// `src/workers/maintenance_worker.rs` (scheduled PatternLearning task).
 pub fn get_patterns(
     conn: &rusqlite::Connection,
     min_success_rate: f32,
 ) -> Result<Vec<Pattern>, rusqlite::Error> {
-    let mut stmt = conn.prepare("SELECT id, signature, frequency, success_rate FROM learning_patterns WHERE success_rate >= ?1")?;
+    let mut stmt = conn.prepare("SELECT id, signature, frequency, success_rate, actions FROM learning_patterns WHERE success_rate >= ?1")?;
     let rows = stmt.query_map(rusqlite::params![min_success_rate], |row| {
+        let actions_str: String = row.get(4)?;
+        let actions: Vec<String> = serde_json::from_str(&actions_str).unwrap_or_default();
         Ok(Pattern {
             id: row.get(0)?,
             context_signature: row.get(1)?,
             frequency: row.get(2)?,
             success_rate: row.get(3)?,
-            actions: Vec::new(),
+            actions,
         })
     })?;
     let mut patterns = Vec::new();

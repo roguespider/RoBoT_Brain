@@ -7,6 +7,9 @@
 use anyhow::Result;
 use std::sync::Arc;
 
+use crate::common::principles::knowledge_graph::{
+    edges_by_source, insert_node, list_graph_ids, nodes_by_kind,
+};
 use crate::database::queries::ai_model::{
     insert_ai_model, list_models, query_default_model, query_models_by_provider,
 };
@@ -20,8 +23,8 @@ use crate::database::queries::conversation::{
     count_conversations, insert_conversation, query_conversations_by_session, query_last_message,
 };
 use crate::database::queries::diagnostics::{
-    count_diagnostics_by_severity, insert_diagnostic, list_diagnostics,
-    query_diagnostics_by_severity,
+    count_health_reports_by_status, insert_health_report, list_health_reports,
+    query_health_reports_by_status,
 };
 use crate::database::queries::execution::{
     count_executions_by_plan, insert_execution, query_executions_by_plan, query_failed_executions,
@@ -50,9 +53,6 @@ use crate::database::queries::workflow::{
     insert_workflow, list_workflows, query_workflow_by_name, query_workflows_with_deps,
 };
 use crate::database::sqlite::SqliteDatabase;
-use crate::common::principles::knowledge_graph::{
-    edges_by_source, insert_node, list_graph_ids, nodes_by_kind,
-};
 
 /// Maintenance: exercise all query functions via a single connection.
 pub async fn maintain(db: &Arc<SqliteDatabase>) -> Result<()> {
@@ -81,10 +81,10 @@ pub async fn maintain(db: &Arc<SqliteDatabase>) -> Result<()> {
     count_conversations(&conn, "none")?;
 
     // Diagnostics (4 functions)
-    insert_diagnostic(&conn, "m", "INFO", "maint", "test", "maint", 0)?;
-    query_diagnostics_by_severity(&conn, "WARN")?;
-    list_diagnostics(&conn)?;
-    count_diagnostics_by_severity(&conn)?;
+    insert_health_report(&conn, "m", "maint", "OK", "test maintenance")?;
+    query_health_reports_by_status(&conn, "warning")?;
+    list_health_reports(&conn)?;
+    count_health_reports_by_status(&conn)?;
 
     // Execution (4 functions)
     insert_execution(&conn, "m", "m", "m", "test", true)?;

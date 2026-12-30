@@ -55,6 +55,8 @@ pub struct McpContextSystems {
     pub shared_personality: Arc<std::sync::Mutex<crate::common::personality::Personality>>,
     pub world_model: Arc<WorldModel>,
     pub enforcer: Arc<WorkflowEnforcer>,
+    /// Shared human approval queue (Architecture Chapter 12 "Human Approval").
+    pub approval_queue: crate::execution::approval::ApprovalQueue,
     pub conversation_engine: Arc<std::sync::Mutex<ConversationEngine>>,
     /// Storage Architecture: storage layers, policies, audit trails (Architecture Chapter 21).
     pub storage: StorageArchitecture,

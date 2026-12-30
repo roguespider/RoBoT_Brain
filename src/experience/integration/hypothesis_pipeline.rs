@@ -16,6 +16,7 @@ use crate::experience::hypothesis::HypothesisEngine;
 use crate::experience::hypothesis::core::hypothesis::{
     Hypothesis, HypothesisCategory, HypothesisConfidence, HypothesisStatus,
 };
+use crate::experience::hypothesis::core::lifecycle::HypothesisLifecycle;
 use crate::experience::hypothesis::services::generator::HypothesisGenerator;
 use crate::experience::types::Experience;
 
@@ -58,6 +59,9 @@ pub struct HypothesisPipeline {
     config: HypothesisPipelineConfig,
     engine: Arc<HypothesisEngine>,
     generator: Arc<HypothesisGenerator>,
+    /// Lifecycle state transitions (core/lifecycle.rs): `archive_old` routes
+    /// through it so the lifecycle module owns the Archived transition.
+    lifecycle: HypothesisLifecycle,
     bus: Arc<ExperienceBus>,
     hypotheses: Arc<tokio::sync::RwLock<std::collections::HashMap<String, Hypothesis>>>,
 }
@@ -75,6 +79,7 @@ impl HypothesisPipeline {
             config,
             engine,
             generator,
+            lifecycle: HypothesisLifecycle::new(),
             bus,
             hypotheses: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
         }
@@ -233,7 +238,7 @@ impl HypothesisPipeline {
         store.retain(|id, hypothesis| {
             if hypothesis.updated_at < cutoff && hypothesis.status != HypothesisStatus::Archived {
                 tracing::trace!("Archiving hypothesis {}", id);
-                hypothesis.status = HypothesisStatus::Archived;
+                self.lifecycle.archive(hypothesis);
                 archived += 1;
                 false // Remove from active store
             } else {
