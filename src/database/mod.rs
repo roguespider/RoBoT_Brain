@@ -86,12 +86,13 @@ impl From<std::io::Error> for DatabaseError {
 /// Per Architecture §21: backup copies the primary database file
 /// to preserve data integrity for recovery.
 pub fn backup_database(path: &str) -> Result<(), DatabaseError> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .ok_or_else(|| DatabaseError::DestinationError("Cannot determine exe directory".into()))?;
-
-    let source = exe_dir.join("robot_brain.db");
+    // The main database location is resolved through the deployment path
+    // manager (single source of truth for every data path).
+    let source = crate::deployment::paths::PathManager::new()
+        .map_err(|e| {
+            DatabaseError::DestinationError(format!("Cannot determine exe directory: {e}"))
+        })?
+        .database_path();
     if !source.exists() {
         return Err(DatabaseError::SourceNotFound(
             source.to_string_lossy().into(),

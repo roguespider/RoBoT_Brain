@@ -2,6 +2,7 @@
 // Workflow and list tools execution
 
 use crate::api::bridge::tools::{ToolOutput, get_tools_async};
+use crate::deployment::paths::MAIN_DB_FILE_NAME;
 
 use super::inputs::{GetWorkflowInput, ListToolsInput};
 
@@ -17,7 +18,7 @@ pub async fn execute_get_workflow(input: GetWorkflowInput) -> Result<ToolOutput,
                 "NEVER_explore_project": "DO NOT explore the project directory structure. Only look in files_to_import folder via list_importable tool.",
                 "where_to_look": "Use import_folder path from list_importable response - this is the files_to_import location",
                 "do_NOT_look_here": ["current project folder", "source code directories like src/", "anywhere except import_folder"],
-                "reason": "robot_brain.exe, robot_brain.db, and files_to_import are ALL in the robot_brain directory",
+                "reason": format!("robot_brain.exe, {MAIN_DB_FILE_NAME}, and files_to_import are ALL in the robot_brain directory"),
                 "look_at": "Check response.IMPORTANT_SCOPING.this_folder for the exact path to use"
             },
             "mandatory_steps": [
@@ -139,7 +140,7 @@ pub async fn execute_get_workflow(input: GetWorkflowInput) -> Result<ToolOutput,
             },
             "directory_structure": {
                 "exe_location": "robot_brain.exe or robot_brain",
-                "db_location": "robot_brain.db (in same directory as exe)",
+                "db_location": format!("{MAIN_DB_FILE_NAME} (in same directory as exe)"),
                 "import_folder": "files_to_import/ (in same directory as exe)",
                 "note": "All paths are relative to executable location"
             },

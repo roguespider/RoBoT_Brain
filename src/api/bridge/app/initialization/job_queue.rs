@@ -16,7 +16,7 @@ use crate::experience::queue::JobQueue;
 /// Returns `true` if all operations succeed, `false` if database init fails.
 pub(crate) fn verify_job_queue() -> bool {
     // Isolated database in the OS temp directory: probe rows are written to
-    // their own robot_brain.db, never to the production database.
+    // an isolated database, never to the production database.
     let probe_dir = std::env::temp_dir().join(format!(
         "robot_brain_diagnostics_job_queue_{}",
         uuid::Uuid::new_v4()

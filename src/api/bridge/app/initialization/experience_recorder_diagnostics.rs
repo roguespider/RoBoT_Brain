@@ -15,7 +15,7 @@ use crate::experience::types::ExperienceType;
 /// Returns `Ok(())` on success, `Err(msg)` on failure.
 pub fn verify_experience_recorder() -> std::result::Result<(), String> {
     // Isolated database in the OS temp directory: probe experiences are written
-    // to their own robot_brain.db, never to the production database.
+    // to an isolated database, never to the production database.
     let probe_dir = std::env::temp_dir().join(format!(
         "robot_brain_diagnostics_experience_recorder_{}",
         uuid::Uuid::new_v4()

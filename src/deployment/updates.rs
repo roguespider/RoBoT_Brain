@@ -11,14 +11,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::deployment::backup::BackupManager;
+use crate::deployment::paths::PathManager;
 
-/// Live database file name beside the executable (matches the deployment
-/// directory layout in the workflow rules).
-const DATABASE_FILE: &str = "robot_brain.db";
 /// Update manifest file name read from the install directory.
 const MANIFEST_FILE: &str = "update_manifest.json";
-/// Backup directory used for pre-update backups.
-const BACKUP_DIR: &str = "backups";
 
 /// Result of an update check.
 #[derive(Debug, Clone)]
@@ -104,9 +100,13 @@ impl UpdateManager {
     }
 
     /// Create a backup of the database before performing an update.
+    ///
+    /// Both the database location and the backup directory (`data/backups/`
+    /// per the Chapter 31 layout) are resolved through the path manager.
     pub fn backup_before_update(&self) -> Result<(), String> {
-        let db_path = self.install_dir.join(DATABASE_FILE);
-        let backup_dir = self.install_dir.join(BACKUP_DIR);
+        let paths = PathManager::with_install_dir(self.install_dir.clone());
+        let db_path = paths.database_path();
+        let backup_dir = paths.backups_dir();
         let manager = BackupManager::new(backup_dir, db_path);
         let name = manager.create_backup()?;
         tracing::info!(backup = %name, "Pre-update backup created");

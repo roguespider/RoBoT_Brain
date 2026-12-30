@@ -17,18 +17,20 @@ impl ObjectiveQueue {
     /// Create a new persistent queue backed by SQLite (§4 — survives cycles).
     /// Falls back to in-memory only if the database cannot be opened.
     pub fn new() -> Self {
-        // Resolve database beside the executable (not the CWD). A bare
-        // relative path previously created robot_brain.db in the process
-        // working directory (e.g. project root during cargo check), which
-        // is wrong: the DB must always live beside robot_brain.exe.
-        let db_path = std::env::current_exe()
-            .ok()
-            .and_then(|p| {
-                let canonical = std::fs::canonicalize(&p).unwrap_or(p);
-                canonical.parent().map(|parent| parent.to_path_buf())
-            })
-            .map(|exe_dir| exe_dir.join("robot_brain.db"))
-            .unwrap_or_else(|| std::path::PathBuf::from("robot_brain.db"));
+        // Resolve the database beside the executable through the deployment
+        // path manager (not the CWD). A bare relative path previously created
+        // the database in the process working directory (e.g. project root
+        // during cargo check), which is wrong: the DB must always live beside
+        // the executable. The CWD-relative fallback only applies when the
+        // executable path cannot be resolved at all.
+        let db_path = crate::deployment::paths::PathManager::new()
+            .map(|pm| pm.database_path())
+            .unwrap_or_else(|e| {
+                tracing::warn!(
+                    "Could not resolve executable path for the objective queue database: {e}. Using CWD-relative fallback."
+                );
+                std::path::PathBuf::from(crate::deployment::paths::MAIN_DB_FILE_NAME)
+            });
         match Self::open(&db_path.to_string_lossy()) {
             Ok(queue) => queue,
             Err(err) => {

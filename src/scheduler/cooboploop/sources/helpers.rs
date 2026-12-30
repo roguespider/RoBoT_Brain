@@ -5,13 +5,14 @@
 //! and knowledge corrections.
 
 use super::super::queue::{AgentGoal, GoalStatus};
+use crate::deployment::paths::MAIN_DB_FILE_NAME;
 use crate::knowledge::types::KnowledgeStatus;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Resolve the database path from multiple sources, in priority order:
 /// 1. `ROBOT_BRAIN_DB` environment variable
-/// 2. Default: `{exe_dir}/robot_brain.db` (same path as SqliteDatabase)
+/// 2. Default: `{exe_dir}/{MAIN_DB_FILE_NAME}` (same path as SqliteDatabase)
 pub fn resolve_db_path() -> PathBuf {
     // Priority 1: explicit environment variable
     if let Ok(env_path) = std::env::var("ROBOT_BRAIN_DB") {
@@ -22,11 +23,11 @@ pub fn resolve_db_path() -> PathBuf {
     if let Ok(exe_path) = std::env::current_exe()
         && let Some(parent) = exe_path.parent()
     {
-        return parent.join("robot_brain.db");
+        return parent.join(MAIN_DB_FILE_NAME);
     }
 
     // Priority 3: working directory fallback
-    PathBuf::from("robot_brain.db")
+    PathBuf::from(MAIN_DB_FILE_NAME)
 }
 
 /// Query active strategic objectives from the database.

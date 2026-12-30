@@ -23,7 +23,7 @@ use uuid::Uuid;
 /// Returns `true` if all operations succeed, `false` if database init fails.
 pub async fn verify_experience_repository() -> bool {
     // Isolated database in the OS temp directory: probe rows are written to
-    // their own robot_brain.db, never to the production database.
+    // an isolated database, never to the production database.
     let probe_dir = std::env::temp_dir().join(format!(
         "robot_brain_diagnostics_exp_repo_{}",
         Uuid::new_v4()

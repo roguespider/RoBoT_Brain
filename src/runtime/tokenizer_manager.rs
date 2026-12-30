@@ -60,8 +60,26 @@ impl TokenizerManager {
             }
         }
 
-        // Determine the tokenizer path and validate it exists
-        let path = format!("models/{model_name}/tokenizer.json");
+        // Determine the tokenizer path and validate it exists. The models
+        // root is resolved through the deployment path manager (Chapter 31
+        // layout); the CWD-relative fallback only applies when the executable
+        // path cannot be resolved at all.
+        let path = match crate::deployment::paths::PathManager::new() {
+            Ok(pm) => pm
+                .models_dir()
+                .join(model_name)
+                .join("tokenizer.json")
+                .to_string_lossy()
+                .into_owned(),
+            Err(e) => {
+                tracing::debug!(
+                    tokenizer_id = %tokenizer_id,
+                    error = %e,
+                    "Tokenizer models root unavailable; using CWD-relative path"
+                );
+                format!("models/{model_name}/tokenizer.json")
+            }
+        };
         if !Path::new(&path).exists() {
             // Use a reasonable default path even if file doesn't exist on disk
             // The manager tracks metadata regardless of physical file presence

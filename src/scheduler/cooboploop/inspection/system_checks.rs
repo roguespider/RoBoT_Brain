@@ -75,8 +75,7 @@ pub fn inspect_operating_system(inspector: &mut Inspector) {
             }
             #[cfg(not(target_os = "windows"))]
             {
-                if let Ok(output) = std::process::Command::new("df").args(["-k", "."]).output()
-                {
+                if let Ok(output) = std::process::Command::new("df").args(["-k", "."]).output() {
                     let stdout = String::from_utf8_lossy(&output.stdout);
                     if let Some(last_line) = stdout.lines().last() {
                         let cols: Vec<&str> = last_line.split_whitespace().collect();
@@ -269,7 +268,7 @@ pub fn inspect_storage_and_database(inspector: &mut Inspector) {
             None,
         ),
     }
-    let database_path = directory.join("robot_brain.db");
+    let database_path = directory.join(crate::deployment::paths::MAIN_DB_FILE_NAME);
     match std::fs::metadata(&database_path) {
         Ok(metadata) if metadata.is_file() => {}
         Ok(metadata) => inspector.record_issue(
@@ -280,7 +279,11 @@ pub fn inspect_storage_and_database(inspector: &mut Inspector) {
                 metadata.len(),
                 database_path.display()
             ),
-            "Restore robot_brain.db from backup or recreate the database",
+            format!(
+                "Restore {} from backup or recreate the database",
+                crate::deployment::paths::MAIN_DB_FILE_NAME
+            )
+            .as_str(),
             Some(database_path.to_string_lossy().to_string()),
             None,
         ),

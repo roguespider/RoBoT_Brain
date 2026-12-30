@@ -18,7 +18,7 @@ use crate::experience::worker_manager::WorkerManager;
 /// Returns `Err` if the isolated database cannot be initialized.
 pub async fn run_worker_probes() -> std::result::Result<(), String> {
     // Isolated database in the OS temp directory: probe jobs are written to
-    // their own robot_brain.db, never to the production database.
+    // an isolated database, never to the production database.
     let probe_dir = std::env::temp_dir().join(format!(
         "robot_brain_diagnostics_worker_{}",
         uuid::Uuid::new_v4()

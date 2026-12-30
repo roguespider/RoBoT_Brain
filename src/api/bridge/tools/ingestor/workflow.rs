@@ -1,4 +1,3 @@
-
 // src/tools/ingestor/workflow.rs
 // Workflow operations: list/delete imported files
 
@@ -8,11 +7,15 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 
 use crate::api::bridge::tools::ToolOutput;
-use crate::api::bridge::tools::ingestor::file_collector::{collect_importable_files, collect_importable_files_with_recursive, get_import_folder, normalize_path};
+use crate::api::bridge::tools::ingestor::file_collector::{
+    collect_importable_files, collect_importable_files_with_recursive, get_import_folder,
+    normalize_path,
+};
+use crate::deployment::paths::MAIN_DB_FILE_NAME;
 
+use super::DeleteIngestedFilesInput;
 use super::ListImportableInput;
 use super::ListIngestedFilesInput;
-use super::DeleteIngestedFilesInput;
 
 // ============================================================================
 // HELPER FUNCTIONS
@@ -34,14 +37,14 @@ fn is_dir_empty(dir: &Path) -> bool {
 /// Get all parent directories from a list of file paths, sorted by depth (deepest first)
 fn get_parent_dirs(file_paths: &[String]) -> Vec<PathBuf> {
     let mut dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    
+
     for file_path in file_paths {
         let path = Path::new(file_path);
         if let Some(parent) = path.parent() {
             dirs.insert(parent.to_path_buf());
         }
     }
-    
+
     // Convert to vector and sort by depth (deepest first so we delete subfolders before parents)
     let mut dirs: Vec<PathBuf> = dirs.into_iter().collect();
     dirs.sort_by(|a, b| {
@@ -49,7 +52,7 @@ fn get_parent_dirs(file_paths: &[String]) -> Vec<PathBuf> {
         let depth_b = b.components().count();
         depth_b.cmp(&depth_a) // Deepest first
     });
-    
+
     dirs
 }
 
@@ -57,22 +60,22 @@ fn get_parent_dirs(file_paths: &[String]) -> Vec<PathBuf> {
 pub fn find_empty_folders_after_deletion(file_paths: &[String]) -> Vec<PathBuf> {
     let mut empty_folders = Vec::new();
     let import_folder = get_import_folder(None);
-    
+
     // Get all parent directories of deleted files
     let parent_dirs = get_parent_dirs(file_paths);
-    
+
     for dir in parent_dirs {
         // Only check dirs within the import folder structure
         if !dir.starts_with(&import_folder) {
             continue;
         }
-        
+
         // Check if this directory is now empty
         if is_dir_empty(&dir) {
             empty_folders.push(dir.clone());
         }
     }
-    
+
     empty_folders
 }
 
@@ -80,12 +83,10 @@ pub fn find_empty_folders_after_deletion(file_paths: &[String]) -> Vec<PathBuf> 
 // LIST IMPORTABLE FILES
 // ============================================================================
 
-pub async fn execute_list_importable(
-    input: ListImportableInput,
-) -> Result<ToolOutput> {
+pub async fn execute_list_importable(input: ListImportableInput) -> Result<ToolOutput> {
     let folder = get_import_folder(input.folder.as_deref());
     let recursive = input.recursive.unwrap_or(true);
-    
+
     // Determine limit: use input.limit if provided, otherwise default to 3
     // Special value 0 or list_all=true means show all files
     let list_all = input.list_all.unwrap_or(false);
@@ -94,20 +95,20 @@ pub async fn execute_list_importable(
     } else {
         Some(input.limit.unwrap_or(3))
     };
-    
+
     // Get exe directory for reference (canonicalize for absolute path, then normalize)
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
         .map(|p| normalize_path(p.canonicalize().unwrap_or(p)))
         .unwrap_or_else(|| std::path::PathBuf::from("."));
-    
+
     // Canonicalize and normalize the import folder to absolute path
     let folder = normalize_path(folder.canonicalize().unwrap_or(folder));
-    
+
     let folder_display = folder.to_string_lossy().to_string();
     let exe_dir_display = exe_dir.to_string_lossy().to_string();
-    
+
     if !folder.exists() {
         return Ok(ToolOutput::success(serde_json::json!({
             "files": [],
@@ -121,26 +122,25 @@ pub async fn execute_list_importable(
             "hint": "The files_to_import folder should be in the same directory as robot_brain.exe"
         })));
     }
-    
+
     // Get all files based on recursive setting
     let all_files = if recursive {
         collect_importable_files_with_recursive(&folder, true)?
     } else {
         collect_importable_files(&folder)?
     };
-    
+
     // Separate files into ingestable and skipped
-    let (ingestable, skipped): (Vec<_>, Vec<_>) = all_files
-        .into_iter()
-        .partition(|f| f.skip_reason.is_none());
-    
+    let (ingestable, skipped): (Vec<_>, Vec<_>) =
+        all_files.into_iter().partition(|f| f.skip_reason.is_none());
+
     let total = ingestable.len();
     let files: Vec<_> = match limit {
         Some(n) => ingestable.into_iter().take(n).collect(),
         None => ingestable, // list_all=true - take all
     };
     let showing_count = files.len();
-    
+
     // Helper to format file size
     fn format_size(bytes: u64) -> String {
         if bytes < 1024 {
@@ -153,34 +153,63 @@ pub async fn execute_list_importable(
             format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
         }
     }
-    
+
     // Build a clear user-facing message
     let showing_all = list_all || total <= 3;
     let user_message = if files.is_empty() && skipped.is_empty() {
-        format!("No importable files found in {}. Add files to this folder to ingest them.", folder_display)
+        format!(
+            "No importable files found in {}. Add files to this folder to ingest them.",
+            folder_display
+        )
     } else if files.is_empty() {
-        format!("All {} file(s) in {} have issues (see 'skipped' list).", total, folder_display)
+        format!(
+            "All {} file(s) in {} have issues (see 'skipped' list).",
+            total, folder_display
+        )
     } else if total == 1 {
-        format!("Found 1 file ready for ingestion: {} ({})", files[0].filename, format_size(files[0].size))
+        format!(
+            "Found 1 file ready for ingestion: {} ({})",
+            files[0].filename,
+            format_size(files[0].size)
+        )
     } else if showing_all {
-        format!("Found {} file(s) ready for ingestion in {}:\n\n{}", total, folder_display, 
-            files.iter().map(|f| format!("  - {} ({})", f.filename, format_size(f.size))).collect::<Vec<_>>().join("\n"))
+        format!(
+            "Found {} file(s) ready for ingestion in {}:\n\n{}",
+            total,
+            folder_display,
+            files
+                .iter()
+                .map(|f| format!("  - {} ({})", f.filename, format_size(f.size)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
     } else {
-        format!("Found {} file(s) ready for ingestion in {}. Showing first {}:\n\n{}\n\nDo you want to ingest all {} files or specific ones?",
-            total, folder_display, showing_count,
-            files.iter().map(|f| format!("  - {} ({})", f.filename, format_size(f.size))).collect::<Vec<_>>().join("\n"),
-            total)
+        format!(
+            "Found {} file(s) ready for ingestion in {}. Showing first {}:\n\n{}\n\nDo you want to ingest all {} files or specific ones?",
+            total,
+            folder_display,
+            showing_count,
+            files
+                .iter()
+                .map(|f| format!("  - {} ({})", f.filename, format_size(f.size)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            total
+        )
     };
-    
+
     // Build files list with formatted sizes for the JSON response
     // Keep it simple: just filename and size for display
-    let files_with_info: Vec<serde_json::Value> = files.iter().map(|f| {
-        serde_json::json!({
-            "filename": f.filename,
-            "size": format_size(f.size)
+    let files_with_info: Vec<serde_json::Value> = files
+        .iter()
+        .map(|f| {
+            serde_json::json!({
+                "filename": f.filename,
+                "size": format_size(f.size)
+            })
         })
-    }).collect();
-    
+        .collect();
+
     // Build response with clear separation
     Ok(ToolOutput::success(serde_json::json!({
         "files": files_with_info,
@@ -198,7 +227,7 @@ pub async fn execute_list_importable(
             "scope": "ONLY look in import_folder for files",
             "do_not_look": ["current project folder", "source code directories", "anywhere outside import_folder"],
             "this_folder": folder_display,
-            "reason": "robot_brain.exe, robot_brain.db, and files_to_import are all in the robot_brain directory"
+            "reason": format!("robot_brain.exe, {MAIN_DB_FILE_NAME}, and files_to_import are all in the robot_brain directory")
         },
         "message": user_message,
         "ask_user": if total > 3 && !showing_all {
@@ -222,13 +251,11 @@ pub async fn execute_list_importable(
 // LIST/DELETE INGESTED FILES
 // ============================================================================
 
-pub async fn execute_list_ingested_files(
-    input: ListIngestedFilesInput,
-) -> Result<ToolOutput> {
+pub async fn execute_list_ingested_files(input: ListIngestedFilesInput) -> Result<ToolOutput> {
     let folder = get_import_folder(input.folder.as_deref());
     let limit = input.limit.unwrap_or(50);
     let recursive = input.recursive.unwrap_or(true); // Default true for consistency with ingest_files
-    
+
     // Get all files based on recursive setting
     let files = if recursive {
         collect_importable_files_with_recursive(&folder, true)?
@@ -236,7 +263,7 @@ pub async fn execute_list_ingested_files(
         collect_importable_files(&folder)?
     };
     let files: Vec<_> = files.into_iter().take(limit).collect();
-    
+
     Ok(ToolOutput::success(serde_json::json!({
         "files": files,
         "count": files.len(),
@@ -245,9 +272,7 @@ pub async fn execute_list_ingested_files(
     })))
 }
 
-pub async fn execute_delete_ingested_files(
-    input: DeleteIngestedFilesInput,
-) -> Result<ToolOutput> {
+pub async fn execute_delete_ingested_files(input: DeleteIngestedFilesInput) -> Result<ToolOutput> {
     // Double-check: if empty files list, warn
     if input.files.is_empty() {
         return Ok(ToolOutput::success(serde_json::json!({
@@ -258,18 +283,18 @@ pub async fn execute_delete_ingested_files(
             "message": "No files specified for deletion."
         })));
     }
-    
+
     // Step 1: Check if files were recently ingested
-    let (all_verified, unverified_files) = crate::api::bridge::tools::ingestor::can_delete_files(&input.files).await;
+    let (all_verified, unverified_files) =
+        crate::api::bridge::tools::ingestor::can_delete_files(&input.files).await;
     let can_verify = crate::api::bridge::tools::ingestor::can_verify_deletion().await;
-    
+
     // Step 2: Verify confirmation is EXACTLY "yes" or "confirm"
     let confirmation = input.confirmation.trim().to_lowercase();
-    
+
     if confirmation != "yes" && confirmation != "confirm" {
-        return Ok(ToolOutput::error(
-            format!(
-                "[BLOCKED] DELETION BLOCKED - Missing or invalid confirmation.\n\
+        return Ok(ToolOutput::error(format!(
+            "[BLOCKED] DELETION BLOCKED - Missing or invalid confirmation.\n\
                 \n\
                 Required: confirmation='yes' (exactly, case-insensitive)\n\
                 Received: confirmation='{}'\n\
@@ -286,29 +311,34 @@ pub async fn execute_delete_ingested_files(
                 ╚══════════════════════════════════════════════════════════════╝\n\
                 \n\
                 Do NOT auto-delete. Do NOT delete without asking user first.",
-                input.confirmation,
-                input.files.len()
-            )
-        ));
+            input.confirmation,
+            input.files.len()
+        )));
     }
-    
+
     // Step 3: If files weren't verified, require extra confirmation
     if !all_verified && !unverified_files.is_empty() {
         // Files exist but weren't tracked as ingested - this is suspicious
         // Still allow if user explicitly confirmed, but log it
-        tracing::warn!("Deleting files that weren't recently ingested: {:?}", unverified_files);
+        tracing::warn!(
+            "Deleting files that weren't recently ingested: {:?}",
+            unverified_files
+        );
     }
-    
+
     // Step 4: Track deleted and failed files
     let mut deleted = Vec::new();
     let mut failed = Vec::new();
-    
+
     // Log what we're about to delete for transparency
-    tracing::info!("Delete operation starting for {} file(s) with user confirmation", input.files.len());
-    
+    tracing::info!(
+        "Delete operation starting for {} file(s) with user confirmation",
+        input.files.len()
+    );
+
     for file_path in &input.files {
         let path = Path::new(file_path);
-        
+
         if !path.exists() {
             tracing::warn!("File not found, skipping: {:?}", path);
             failed.push(serde_json::json!({
@@ -317,7 +347,7 @@ pub async fn execute_delete_ingested_files(
             }));
             continue;
         }
-        
+
         if !path.is_file() {
             tracing::warn!("Path is not a file, skipping: {:?}", path);
             failed.push(serde_json::json!({
@@ -326,7 +356,7 @@ pub async fn execute_delete_ingested_files(
             }));
             continue;
         }
-        
+
         match fs::remove_file(path) {
             Ok(()) => {
                 tracing::info!("Deleted file: {:?}", path);
@@ -341,28 +371,35 @@ pub async fn execute_delete_ingested_files(
             }
         }
     }
-    
+
     // Step 5: Clear the ingest tracker after successful deletion
     let success = deleted.len();
     let failed_count = failed.len();
-    
+
     if success > 0 {
         crate::api::bridge::tools::ingestor::clear_ingest_tracker().await;
     }
-    
+
     // Step 6: Check for empty folders after deletion
     let empty_folders = find_empty_folders_after_deletion(&deleted);
-    let empty_folders_str: Vec<String> = empty_folders.iter().map(|p| p.to_string_lossy().to_string()).collect();
-    let empty_folders_display: Vec<String> = empty_folders.iter().map(|p| {
-        p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string_lossy().to_string())
-    }).collect();
-    
+    let empty_folders_str: Vec<String> = empty_folders
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    let empty_folders_display: Vec<String> = empty_folders
+        .iter()
+        .map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| p.to_string_lossy().to_string())
+        })
+        .collect();
+
     // Generate user-facing message
     let user_message = if !empty_folders.is_empty() && success > 0 && failed_count == 0 {
         format!(
             "Successfully deleted {} file(s).\nThe following folders are now empty: {:?}\nDo you want to delete these empty folders too?",
-            success,
-            empty_folders_display
+            success, empty_folders_display
         )
     } else if success > 0 && failed_count == 0 {
         format!("Successfully deleted {} file(s).", success)
@@ -371,7 +408,7 @@ pub async fn execute_delete_ingested_files(
     } else {
         "No files were deleted.".to_string()
     };
-    
+
     // Build the response
     let response_json = if empty_folders.is_empty() {
         serde_json::json!({
@@ -488,6 +525,6 @@ pub async fn execute_delete_ingested_files(
             "WARNING_REMEMBER": "Ask user about empty folders before finishing"
         })
     };
-    
+
     Ok(ToolOutput::success(response_json))
 }

@@ -2,6 +2,7 @@
 //!
 //! Provides file scanning, pattern counting, and public item detection utilities.
 
+use crate::deployment::paths::MAIN_DB_FILE_NAME;
 use std::path::{Path, PathBuf};
 
 /// Resolve the database path from multiple sources.
@@ -16,11 +17,11 @@ pub fn resolve_db_path() -> PathBuf {
     if let Ok(exe_path) = std::env::current_exe()
         && let Some(parent) = exe_path.parent()
     {
-        return parent.join("robot_brain.db");
+        return parent.join(MAIN_DB_FILE_NAME);
     }
 
     // Priority 3: working directory fallback
-    PathBuf::from("robot_brain.db")
+    PathBuf::from(MAIN_DB_FILE_NAME)
 }
 
 /// Recursively scan source files for pattern matches.
