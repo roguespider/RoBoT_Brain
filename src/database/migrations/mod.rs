@@ -11,6 +11,8 @@
 // - objective_improvement_target: objectives.improvement_target column
 //   (migration 36, CoObOpLoop.md §3.5 self-improvement taxonomy)
 
+use std::time::Instant;
+
 use anyhow::Result;
 use rusqlite::Connection;
 
@@ -76,6 +78,14 @@ pub fn run(database: &SqliteDatabase) -> Result<()> {
 }
 
 /// Execute migration sequence.
+///
+/// Each version arm runs as one atomic unit: the arm's DDL and its
+/// `schema_version` bump commit together (BEGIN ... COMMIT), and any error
+/// rolls the arm back (ROLLBACK), leaving the database at the previous
+/// version so the next startup retries cleanly. Every arm is traced (start,
+/// outcome, duration) under target "database". After the whole sequence
+/// succeeds, `PRAGMA integrity_check` verifies the result. Errors propagate
+/// unchanged: startup remains fail-fast.
 fn run_migrations(conn: &Connection) -> Result<()> {
     create_migration_table(conn)?;
 
@@ -83,135 +93,277 @@ fn run_migrations(conn: &Connection) -> Result<()> {
 
     // Run all pending migrations sequentially
     while version < 36 {
-        match version {
+        let next = match version {
             0..=2 => {
-                core_data_storage::run(conn)?;
-                version = 3;
+                run_transactional_arm(conn, version, 3, core_data_storage::run)?;
+                3
             }
             3..=5 => {
-                tracking::run(conn)?;
-                scheduling::run(conn)?;
-                version = 6;
+                run_transactional_arm(conn, version, 6, |c| {
+                    tracking::run(c)?;
+                    scheduling::run(c)
+                })?;
+                6
             }
             6..=8 => {
-                advanced_features::run(conn)?;
-                version = 9;
+                run_transactional_arm(conn, version, 9, advanced_features::run)?;
+                9
             }
             9 | 10 => {
-                hierarchical_memory::run(conn)?;
-                version = 11;
+                run_transactional_arm(conn, version, 11, hierarchical_memory::run)?;
+                11
             }
             11 => {
-                job_queue::run(conn)?;
-                version = 12;
+                run_transactional_arm(conn, version, 12, job_queue::run)?;
+                12
             }
             12 => {
-                cooboploop::run(conn)?;
-                version = 13;
+                run_transactional_arm(conn, version, 13, cooboploop::run)?;
+                13
             }
             13 => {
-                knowledge_graph::run(conn)?;
-                version = 14;
+                run_transactional_arm(conn, version, 14, knowledge_graph::run)?;
+                14
             }
             14 => {
-                experience_workflow_confidence::run(conn)?;
-                version = 15;
+                run_transactional_arm(conn, version, 15, experience_workflow_confidence::run)?;
+                15
             }
             15 => {
-                new_subsystems_v16::run(conn)?;
-                version = 16;
+                // new_subsystems_v16::run reports rusqlite::Error; convert
+                // it to anyhow so every arm shares one error type.
+                run_transactional_arm(conn, version, 16, |c| {
+                    new_subsystems_v16::run(c).map_err(anyhow::Error::from)
+                })?;
+                16
             }
             16 => {
-                memory_contract::run(conn)?;
-                version = 17;
+                run_transactional_arm(conn, version, 17, memory_contract::run)?;
+                17
             }
             17 => {
-                subsystems_v18::run(conn)?;
-                version = 18;
+                run_transactional_arm(conn, version, 18, subsystems_v18::run)?;
+                18
             }
             18 => {
-                security::run(conn)?;
-                version = 19;
+                run_transactional_arm(conn, version, 19, security::run)?;
+                19
             }
             19 => {
-                cognitive_observability::run(conn)?;
-                version = 20;
+                run_transactional_arm(conn, version, 20, cognitive_observability::run)?;
+                20
             }
             20 => {
-                worker_coordination::run(conn)?;
-                version = 21;
+                run_transactional_arm(conn, version, 21, worker_coordination::run)?;
+                21
             }
             21 => {
-                system_metadata::run(conn)?;
-                version = 22;
+                run_transactional_arm(conn, version, 22, system_metadata::run)?;
+                22
             }
             22 => {
-                configuration::run(conn)?;
-                version = 23;
+                run_transactional_arm(conn, version, 23, configuration::run)?;
+                23
             }
             23 => {
-                split_conversation::run(conn)?;
-                version = 24;
+                run_transactional_arm(conn, version, 24, split_conversation::run)?;
+                24
             }
             24 => {
-                split_planning::run(conn)?;
-                version = 25;
+                run_transactional_arm(conn, version, 25, split_planning::run)?;
+                25
             }
             25 => {
-                split_execution::run(conn)?;
-                version = 26;
+                run_transactional_arm(conn, version, 26, split_execution::run)?;
+                26
             }
             26 => {
-                split_ai_model::run(conn)?;
-                version = 27;
+                run_transactional_arm(conn, version, 27, split_ai_model::run)?;
+                27
             }
             27 => {
-                split_tool::run(conn)?;
-                version = 28;
+                run_transactional_arm(conn, version, 28, split_tool::run)?;
+                28
             }
             28 => {
-                split_architecture_trace::run(conn)?;
-                version = 29;
+                run_transactional_arm(conn, version, 29, split_architecture_trace::run)?;
+                29
             }
             29 => {
-                split_diagnostics::run(conn)?;
-                version = 30;
+                run_transactional_arm(conn, version, 30, split_diagnostics::run)?;
+                30
             }
             30 => {
-                learning_patterns::run(conn)?;
-                version = 31;
+                run_transactional_arm(conn, version, 31, learning_patterns::run)?;
+                31
             }
             31 => {
-                validation::run(conn)?;
-                version = 32;
+                run_transactional_arm(conn, version, 32, validation::run)?;
+                32
             }
             32 => {
-                cooboploop_schema::run(conn)?;
-                version = 33;
+                run_transactional_arm(conn, version, 33, cooboploop_schema::run)?;
+                33
             }
             33 => {
-                schema_convergence::run(conn)?;
-                version = 34;
+                // schema_convergence::run opens its own transaction via
+                // with_transaction; SQLite rejects a nested BEGIN, so the
+                // runner must not wrap this arm in a second transaction.
+                run_module_transactional_arm(conn, version, 34, schema_convergence::run)?;
+                34
             }
             34 => {
-                planning_state::run(conn)?;
-                version = 35;
+                run_transactional_arm(conn, version, 35, planning_state::run)?;
+                35
             }
             35 => {
-                objective_improvement_target::run(conn)?;
-                version = 36;
+                // objective_improvement_target::run opens its own
+                // transaction via with_transaction (see arm 33).
+                run_module_transactional_arm(conn, version, 36, objective_improvement_target::run)?;
+                36
             }
             _ => break,
-        }
-        set_version(conn, version)?;
+        };
+        version = next;
     }
+
+    verify_database_integrity(conn)?;
 
     Ok(())
 }
 
+/// Run one migration arm inside an explicit SQLite transaction.
+///
+/// The arm's DDL and its `schema_version` bump are one atomic unit:
+/// COMMIT on success, ROLLBACK on error. The failure is logged under
+/// target "database" and the error propagates, so startup remains
+/// fail-fast and the database stays at the previous version for the
+/// next startup to retry.
+fn run_transactional_arm(
+    conn: &Connection,
+    from: i32,
+    to: i32,
+    step: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<()> {
+    let started = Instant::now();
+    tracing::info!(
+        target: "database",
+        from_version = from,
+        to_version = to,
+        "migration arm starting"
+    );
+
+    conn.execute_batch("BEGIN")?;
+    let outcome = step(conn).and_then(|()| set_version(conn, to));
+    match outcome {
+        Ok(()) => {
+            conn.execute_batch("COMMIT")?;
+            tracing::info!(
+                target: "database",
+                from_version = from,
+                to_version = to,
+                duration_ms = started.elapsed().as_millis() as u64,
+                outcome = "success",
+                "migration arm completed"
+            );
+            Ok(())
+        }
+        Err(e) => {
+            tracing::error!(
+                target: "database",
+                from_version = from,
+                to_version = to,
+                duration_ms = started.elapsed().as_millis() as u64,
+                outcome = "failure",
+                error = %e,
+                "migration arm failed; transaction rolled back"
+            );
+            conn.execute_batch("ROLLBACK")?;
+            Err(e)
+        }
+    }
+}
+
+/// Run one migration arm whose module opens its own transaction.
+///
+/// [`schema_convergence::run`] and [`objective_improvement_target::run`]
+/// wrap their DDL in [`crate::database::transactions::with_transaction`];
+/// SQLite rejects a nested BEGIN ("cannot start a transaction within a
+/// transaction"), so the runner must not add a second transaction around
+/// them. This variant provides the same per-version tracing and the same
+/// fail-fast semantics: the module's transaction rolls back its own DDL
+/// on error, the failure is logged, and the error propagates. The
+/// `schema_version` bump only runs after the module succeeded, so a
+/// failed arm leaves the version at its previous value.
+fn run_module_transactional_arm(
+    conn: &Connection,
+    from: i32,
+    to: i32,
+    step: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<()> {
+    let started = Instant::now();
+    tracing::info!(
+        target: "database",
+        from_version = from,
+        to_version = to,
+        "migration arm starting"
+    );
+
+    let outcome = step(conn).and_then(|()| set_version(conn, to));
+    match outcome {
+        Ok(()) => {
+            tracing::info!(
+                target: "database",
+                from_version = from,
+                to_version = to,
+                duration_ms = started.elapsed().as_millis() as u64,
+                outcome = "success",
+                "migration arm completed"
+            );
+            Ok(())
+        }
+        Err(e) => {
+            tracing::error!(
+                target: "database",
+                from_version = from,
+                to_version = to,
+                duration_ms = started.elapsed().as_millis() as u64,
+                outcome = "failure",
+                error = %e,
+                "migration arm failed; module transaction rolled back"
+            );
+            Err(e)
+        }
+    }
+}
+
+/// Verify the migrated database with `PRAGMA integrity_check`.
+///
+/// Mirrors `MaintenanceWorker::task_integrity_check`
+/// (src/workers/maintenance_worker.rs): a non-ok report is logged and
+/// propagated as an error, matching this module's fail-fast style.
+fn verify_database_integrity(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA integrity_check")?;
+    let report: String = stmt.query_row([], |row| row.get(0))?;
+    if report == "ok" {
+        tracing::info!(
+            target: "database",
+            "post-migration PRAGMA integrity_check: ok"
+        );
+        Ok(())
+    } else {
+        tracing::error!(
+            target: "database",
+            report = %report,
+            "post-migration PRAGMA integrity_check reported corruption"
+        );
+        Err(anyhow::anyhow!("PRAGMA integrity_check reported: {report}"))
+    }
+}
+
 // ==========================================================
 // Migration tracking
-// ==========================================================
+// ==================================================
 
 fn create_migration_table(conn: &Connection) -> Result<()> {
     conn.execute_batch(
