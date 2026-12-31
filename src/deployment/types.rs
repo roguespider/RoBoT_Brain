@@ -48,6 +48,85 @@ impl BootstrapStep {
             BootstrapStep::CoordinationInit => "CoordinationInit",
         }
     }
+
+    /// Declared prerequisites for this step (Architecture doc "Initialization
+    /// Order": "Each subsystem declares dependencies to prevent invalid startup
+    /// sequences"). Every declaration is derived from (a) the doc initialization
+    /// order (Configuration -> Logging -> Database -> Model Manager -> AI
+    /// Runtime -> Memory -> Knowledge Graph -> Experience -> Learning ->
+    /// Context -> Conversation -> Planning -> Execution -> Tools -> API) and
+    /// (b) the actual data coupling verified in the step bodies of
+    /// `crate::deployment::bootstrap::run_bootstrap`. Only couplings that the
+    /// step bodies really have are declared; [`crate::bootstrap::
+    /// validate_dependencies`] enforces that every declared dependency appears
+    /// earlier in the production step order.
+    pub const fn dependencies(self) -> &'static [BootstrapStep] {
+        match self {
+            // Root step. The step body probes the App-owned database connection
+            // (SELECT 1); it consumes no other step's output. Doc order places
+            // Database after Configuration/Logging, both handled in App::new
+            // before the bootstrap sequence runs.
+            BootstrapStep::DatabaseInit => &[],
+            // Real coupling: the step body queries sqlite_master through
+            // inputs.database.connection() (run_bootstrap StorageInit arm).
+            // Doc order: Database precedes the storage-backed layers (each
+            // memory layer maps to a DB table, Architecture Chapter 21).
+            BootstrapStep::StorageInit => &[BootstrapStep::DatabaseInit],
+            // No real coupling: the step body only type-name-validates the
+            // App-owned PermanentMemory; it consumes neither the database nor
+            // any other step's output. Doc order places Memory after Database,
+            // but that sequence reflects subsystem readiness, not a data
+            // dependency of this step.
+            BootstrapStep::MemoryInit => &[],
+            // Real coupling: the step body persists feature flags and the
+            // runtime profile through inputs.database.connection()
+            // (upsert_configuration). Doc order: Database precedes subsystem
+            // persistence.
+            BootstrapStep::ConfigInit => &[BootstrapStep::DatabaseInit],
+            // Real coupling: the worker subsystem this step validates persists
+            // through the database (BackgroundWorkerSystem::process_tasks ->
+            // insert_worker_task/upsert_worker_status/insert_worker_history,
+            // Architecture Chapter 23.8 DB-backed results), so the database
+            // must be initialized first. Doc order: Database Initialization
+            // precedes Subsystem Initialization.
+            BootstrapStep::WorkersInit => &[BootstrapStep::DatabaseInit],
+            // Real coupling: the step body verifies database health and worker
+            // health (run_bootstrap HealthChecksInit arm). Doc bootstrap
+            // process: Health Validation follows Subsystem Initialization.
+            BootstrapStep::HealthChecksInit => {
+                &[BootstrapStep::DatabaseInit, BootstrapStep::WorkersInit]
+            }
+            // No real coupling: the step body validates the App-owned experience
+            // coordinator/bus are present; it consumes no other step's output.
+            BootstrapStep::ExperienceInit => &[],
+            // Real coupling: the step body persists confidence through
+            // inputs.database.connection() (update_confidence). Doc order:
+            // Learning follows the Database-backed subsystems.
+            BootstrapStep::LearningInit => &[BootstrapStep::DatabaseInit],
+            // No real coupling: the step body validates the App-owned planner
+            // (get_policy); it consumes no other step's output.
+            BootstrapStep::PlanningInit => &[],
+            // Real coupling: the step body wires the App-owned database into the
+            // scheduler and opens the objective queue from the database path
+            // (run_bootstrap ExecutionInit arm). The step body does NOT consume
+            // the planner, so no PlanningInit dependency is declared even
+            // though the doc order lists Planning before Execution.
+            BootstrapStep::ExecutionInit => &[BootstrapStep::DatabaseInit],
+            // No real coupling: the step body registers static tool definitions.
+            BootstrapStep::ToolInit => &[],
+            // No real coupling: the step body reports research provider
+            // readiness and registers the local provider; it consumes neither
+            // the database nor any other step's output.
+            BootstrapStep::ModelInit => &[],
+            // No real coupling: the step body creates the conversation EventBus;
+            // it consumes nothing (it produces the bus CoordinationInit wraps).
+            BootstrapStep::CommunicationInit => &[],
+            // Real intra-array coupling: the step body takes the EventBus created
+            // by the CommunicationInit step (communication_bus.take()); without
+            // it the Orchestrator would wrap an empty default bus.
+            BootstrapStep::CoordinationInit => &[BootstrapStep::CommunicationInit],
+        }
+    }
 }
 
 /// The real components the App owns, threaded into the bootstrap validation

@@ -382,6 +382,27 @@ impl App {
             "Storage layers initialized"
         );
 
+        // Bootstrap dependency validation (Architecture Chapter 31, "Bootstrap
+        // Process": "Each phase must complete successfully before the next
+        // begins"; "Initialization Order": "Each subsystem declares
+        // dependencies to prevent invalid startup sequences"). FATAL by design:
+        // a violated declaration aborts startup before the MCP context is
+        // created. App::run's bootstrap pass stays warn-continue; this
+        // pre-context check is the hard gate.
+        let production_steps = crate::deployment::production_bootstrap_steps();
+        if let Err(e) = crate::bootstrap::validate_dependencies(&database, &production_steps) {
+            tracing::error!(
+                target: "startup",
+                "Bootstrap dependency validation failed: {e}"
+            );
+            return Err(e);
+        }
+        tracing::info!(
+            target: "startup",
+            steps = production_steps.len(),
+            "Bootstrap dependency validation passed"
+        );
+
         // Create MCP context with all systems
         let world_model = Arc::new(crate::knowledge::world_model::WorldModel::new());
         let enforcer = Arc::new(crate::execution::workflows::enforcement::WorkflowEnforcer::new());

@@ -13,6 +13,33 @@
 
 use crate::deployment::types::{BootstrapInputs, BootstrapResult, BootstrapStep, DeploymentError};
 
+/// The production bootstrap step order — the single source of truth.
+///
+/// Consumed by [`run_bootstrap`] (the validation loop) and by the startup
+/// dependency validation in `App::new`
+/// ([`crate::bootstrap::validate_dependencies`]), so both observe exactly one
+/// ordering. Each step's declared prerequisites come from
+/// [`BootstrapStep::dependencies`]; the production order satisfies all of them
+/// (every declared dependency appears earlier in this array).
+pub fn production_bootstrap_steps() -> Vec<BootstrapStep> {
+    vec![
+        BootstrapStep::DatabaseInit,
+        BootstrapStep::StorageInit,
+        BootstrapStep::MemoryInit,
+        BootstrapStep::ConfigInit,
+        BootstrapStep::WorkersInit,
+        BootstrapStep::HealthChecksInit,
+        BootstrapStep::ExperienceInit,
+        BootstrapStep::LearningInit,
+        BootstrapStep::PlanningInit,
+        BootstrapStep::ExecutionInit,
+        BootstrapStep::ToolInit,
+        BootstrapStep::ModelInit,
+        BootstrapStep::CommunicationInit,
+        BootstrapStep::CoordinationInit,
+    ]
+}
+
 /// Run bootstrap sequence (async-compatible).
 /// Per Architecture Chapter 31: validates all subsystems in order over the
 /// components the App already built and returns the hybrid components the
@@ -34,22 +61,7 @@ pub async fn run_bootstrap(
     config: &crate::config::Config,
     inputs: &BootstrapInputs<'_>,
 ) -> Result<BootstrapResult, DeploymentError> {
-    let steps = [
-        BootstrapStep::DatabaseInit,
-        BootstrapStep::StorageInit,
-        BootstrapStep::MemoryInit,
-        BootstrapStep::ConfigInit,
-        BootstrapStep::WorkersInit,
-        BootstrapStep::HealthChecksInit,
-        BootstrapStep::ExperienceInit,
-        BootstrapStep::LearningInit,
-        BootstrapStep::PlanningInit,
-        BootstrapStep::ExecutionInit,
-        BootstrapStep::ToolInit,
-        BootstrapStep::ModelInit,
-        BootstrapStep::CommunicationInit,
-        BootstrapStep::CoordinationInit,
-    ];
+    let steps = production_bootstrap_steps();
     let mut result = BootstrapResult::default();
     // CommunicationInit creates the one and only conversation EventBus; the
     // CoordinationInit step (next in order) wraps it into the Orchestrator so

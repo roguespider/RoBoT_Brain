@@ -20,7 +20,7 @@ pub mod updates;
 
 // Re-export key deployment types
 pub use backup::BackupManager;
-pub use bootstrap::run_bootstrap;
+pub use bootstrap::{production_bootstrap_steps, run_bootstrap};
 pub use environment::{EnvironmentInfo, detect_environment};
 pub use paths::PathManager;
 pub use plugins::{PluginInfo, PluginManager};
