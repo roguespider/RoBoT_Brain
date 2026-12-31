@@ -435,6 +435,44 @@ impl App {
             storage: storage.clone(),
         });
 
+        // Plugin deployment at startup (Architecture Chapter 31, "Plugin
+        // Deployment"): discover, validate, permission-assign, and register
+        // on-disk plugins BEFORE the tool registry is populated, so validated
+        // plugin tools are present from the first tool listing. Invalid
+        // plugins are isolated with a warning; discovery never aborts startup.
+        let plugin_start = std::time::Instant::now();
+        let mut plugin_manager = crate::deployment::PluginManager::new(path_manager.plugins_dir());
+        match plugin_manager.discover_plugins() {
+            Ok(discovered) => {
+                let plugins = plugin_manager.list_plugins();
+                let valid = plugins
+                    .iter()
+                    .filter(|plugin| plugin.validation.valid)
+                    .count();
+                let isolated = plugins.len() - valid;
+                let permissions_assigned: usize = plugins
+                    .iter()
+                    .map(|plugin| plugin.validation.granted_capabilities.len())
+                    .sum();
+                tracing::info!(
+                    target: "startup",
+                    discovered,
+                    valid,
+                    isolated,
+                    plugin_tools_registered = plugin_manager.registered_plugin_tool_count(),
+                    permissions_assigned,
+                    "Plugin deployment complete"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: "startup",
+                    "Plugin discovery failed; continuing without plugins: {e}"
+                );
+            }
+        }
+        record_startup_phase(Some(&database), "plugin_deployment", plugin_start.elapsed());
+
         // Register MCP tools
         crate::api::bridge::tools::register_tools();
 

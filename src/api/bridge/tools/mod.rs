@@ -227,19 +227,93 @@ pub fn register_tools() {
     // Update registry using mutex lock with error handling
     match registry.lock() {
         Ok(mut reg) => {
-            reg.tools = all_tools;
+            merge_builtin_tools(&mut reg, all_tools);
             tracing::info!("Total MCP tools registered: {}", reg.tools.len());
         }
         Err(poisoned) => {
             // Handle poisoned mutex gracefully
             let mut reg = poisoned.into_inner();
-            reg.tools = all_tools;
+            merge_builtin_tools(&mut reg, all_tools);
             tracing::info!(
                 "Total MCP tools registered (recovered from poison): {}",
                 reg.tools.len()
             );
         }
     }
+}
+
+/// Merge built-in tool definitions into the registry while preserving
+/// plugin-provided registrations (Ch31 fix 8, PL2): plugin discovery runs
+/// before `register_tools`, so the registry may already hold plugin tool
+/// definitions. Built-in tools win on name collision; preserved plugin
+/// entries follow the built-ins in listing order.
+fn merge_builtin_tools(reg: &mut ToolRegistry, builtin_tools: Vec<crate::api::mcp::McpTool>) {
+    let mut preserved: Vec<crate::api::mcp::McpTool> = Vec::new();
+    for tool in std::mem::take(&mut reg.tools) {
+        if builtin_tools
+            .iter()
+            .any(|builtin| builtin.name == tool.name)
+        {
+            tracing::warn!(
+                target: "startup",
+                plugin_tool = %tool.name,
+                "Plugin tool name collides with a built-in tool; built-in registration kept"
+            );
+        } else {
+            preserved.push(tool);
+        }
+    }
+    let preserved_count = preserved.len();
+    reg.tools = builtin_tools.into_iter().chain(preserved).collect();
+    tracing::debug!(
+        target: "startup",
+        preserved_plugin_tools = preserved_count,
+        "Built-in registration preserved plugin-provided tool entries"
+    );
+}
+
+/// Register tool definitions provided by validated on-disk plugins
+/// (Architecture Chapter 31 "Plugin Deployment"; Ch31 fix 8 PL2).
+///
+/// Plugin tools are metadata-only registrations: they join the global tool
+/// snapshot ([`registered_tools_snapshot`], served through the `list_tools`
+/// and `get_tool` MCP tools and the LLM-provider tool listing). The MCP
+/// `tools/call` dispatch path (`ToolHandlerCollection::dispatch_tool`)
+/// routes only the fixed built-in handler categories, so a plugin-provided
+/// tool name is not executable over MCP until a matching `ToolHandler` is
+/// added to `ToolHandlerCollection`; no dispatch path is fabricated here.
+///
+/// Names that collide with already-registered tools are skipped (the first
+/// registration wins). Returns the number of tools newly added.
+pub fn register_plugin_tools(plugin_tools: Vec<crate::api::mcp::McpTool>) -> usize {
+    let registry = TOOL_REGISTRY.get_or_init(|| Arc::new(Mutex::new(ToolRegistry::new())));
+    let mut registry_guard = match registry.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let mut added = 0usize;
+    for tool in plugin_tools {
+        if registry_guard
+            .tools
+            .iter()
+            .any(|existing| existing.name == tool.name)
+        {
+            tracing::warn!(
+                target: "startup",
+                plugin_tool = %tool.name,
+                "Plugin tool name already registered; keeping the existing registration"
+            );
+            continue;
+        }
+        tracing::info!(
+            target: "startup",
+            plugin_tool = %tool.name,
+            "Plugin tool registered into the tool registry"
+        );
+        registry_guard.tools.push(tool);
+        added += 1;
+    }
+    added
 }
 
 /// Return a point-in-time copy of all registered tools.
