@@ -102,7 +102,7 @@ impl App {
         // Load external configuration FIRST (Chapter 31 bootstrap process:
         // Configuration precedes all subsystem initialization).
         let config_start = std::time::Instant::now();
-        let config = crate::config::load_config(crate::config::RuntimeProfile::Development);
+        let config = crate::config::load_config(crate::config::RuntimeProfile::default());
         record_startup_phase(None, "load_config", config_start.elapsed());
         crate::api::bridge::logging::apply_logging_config(config.logging.json);
         // Apply the configured log level to the live filter (Architecture
@@ -534,8 +534,8 @@ impl App {
 
         // Run deployment bootstrap verification (Architecture Chapter 31).
         // Verifies all initialization steps completed successfully, using
-        // the runtime profile from the loaded configuration.
-        match crate::deployment::run_bootstrap(self.config.profile).await {
+        // the configuration loaded at startup.
+        match crate::deployment::run_bootstrap(&self.config).await {
             Ok(boot) => {
                 tracing::info!(
                     target: "startup",

@@ -274,7 +274,7 @@ pub fn insert_storage_audit(conn: &Connection, audit: StorageAuditParams<'_>) ->
 /// Core tables).
 ///
 /// Live caller: the `BootstrapStep::ConfigInit` arm of `run_bootstrap` in
-/// `src/deployment/mod.rs` (startup persistence of the feature flags and
+/// `src/deployment/bootstrap.rs` (startup persistence of the feature flags and
 /// the active runtime profile).
 pub fn upsert_configuration(
     conn: &Connection,

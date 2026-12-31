@@ -11,10 +11,20 @@
 //!
 //! Output formats:
 //! - Plain (default): human-readable `fmt` output on stderr.
-//! - JSON: set the environment variable `ROBOT_LOG_JSON=1` to switch to
-//!   `fmt().json()` structured output suitable for automated analysis. The
-//!   same flag is mirrored in the `logging` configuration category
-//!   (`config/robot.json`) for visibility after startup.
+//! - JSON: `fmt().json()` structured output suitable for automated
+//!   analysis.
+//!
+//! Precedence (format and filter level): the external configuration file
+//! (`<install>/config/robot.json`) is authoritative whenever it parses --
+//! its `logging.json` category selects the output format and its
+//! `logging.level` category selects the filter level. The
+//! `ROBOT_LOG_JSON=1` environment variable applies only when no valid
+//! config file could be loaded, and `RUST_LOG` keeps its standard
+//! EnvFilter semantics whenever it is present. Plain format / `info`
+//! level are the final defaults. The subscriber format cannot change
+//! after installation, so every source is resolved before the subscriber
+//! is built ([`init_logging`]); the format is fixed for the process
+//! lifetime.
 
 /// Process-wide flag: `init_logging` installed the tracing subscriber.
 static LOGGING_INITIALIZED: std::sync::atomic::AtomicBool =
@@ -46,10 +56,20 @@ pub fn logging_initialized() -> bool {
 /// subscriber and report it, never panicking.
 ///
 /// Verbosity follows `RUST_LOG` (standard EnvFilter syntax, e.g.
-/// `RUST_LOG=debug` or `RUST_LOG=robot_brain=trace`); unset or invalid
-/// values fall back to `info`.
+/// `RUST_LOG=debug` or `RUST_LOG=robot_brain=trace`) when that variable
+/// is present; otherwise a parsed config file's `logging.level` applies,
+/// and unset or invalid values fall back to `info`. The output format
+/// follows the module-level precedence: external config file first,
+/// `ROBOT_LOG_JSON` environment variable as fallback, plain as default.
 pub fn init_logging() {
-    let json_mode = std::env::var("ROBOT_LOG_JSON").is_ok_and(|value| value == "1");
+    // Format precedence: a successfully parsed external config file is
+    // authoritative; `ROBOT_LOG_JSON=1` applies only when no valid config
+    // file could be loaded; plain format is the final default.
+    let file_config = load_file_config();
+    let json_mode = match &file_config {
+        Some(config) => config.logging.json,
+        None => std::env::var("ROBOT_LOG_JSON").is_ok_and(|value| value == "1"),
+    };
 
     if LOGGING_INITIALIZED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         // Re-entrant call: this module already installed the subscriber.
@@ -57,10 +77,7 @@ pub fn init_logging() {
         return;
     }
 
-    let env_filter = match tracing_subscriber::EnvFilter::try_from_default_env() {
-        Ok(filter) => filter,
-        Err(_) => tracing_subscriber::EnvFilter::new("info"),
-    };
+    let env_filter = resolve_filter(&file_config);
 
     // Both formats install a reloadable EnvFilter (Architecture §29.21:
     // the logging level is a safe hot-reload setting). The reload handle is
@@ -107,6 +124,96 @@ pub fn init_logging() {
     eprintln!("RoBoT Brain MCP server starting...");
 }
 
+/// Attempt to load the external configuration file
+/// (`<install>/config/robot.json`) so its `logging` category can shape the
+/// subscriber before installation. Every failure mode (no install directory,
+/// missing file, invalid JSON) falls back to `None` and therefore to the
+/// environment-only behavior: logging startup never fails or emits errors
+/// because of configuration. The notes below are tracing-level and are
+/// discarded while no subscriber exists yet, keeping the fallback silent.
+fn load_file_config() -> Option<crate::config::Config> {
+    match crate::deployment::paths::PathManager::new() {
+        Ok(path_manager) => {
+            let config_path = path_manager.config_file();
+            match std::fs::read_to_string(&config_path) {
+                Ok(contents) => match serde_json::from_str::<crate::config::Config>(&contents) {
+                    Ok(config) => Some(config),
+                    Err(e) => {
+                        tracing::debug!(
+                            target: "startup",
+                            path = %config_path.display(),
+                            error = %e,
+                            "External config file invalid; using environment logging defaults"
+                        );
+                        None
+                    }
+                },
+                Err(e) => {
+                    tracing::debug!(
+                        target: "startup",
+                        path = %config_path.display(),
+                        error = %e,
+                        "External config file unavailable; using environment logging defaults"
+                    );
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            tracing::debug!(
+                target: "startup",
+                error = %e,
+                "Install directory unavailable; using environment logging defaults"
+            );
+            None
+        }
+    }
+}
+
+/// Resolve the tracing filter (Architecture §29.21). `RUST_LOG` (when
+/// present) keeps its standard EnvFilter semantics, exactly as before; when
+/// it is absent, a parsed config file's `logging.level` applies; `info` is
+/// the final default. Blank or unparseable level directives fall back to
+/// `info` instead of failing startup or silencing all output.
+fn resolve_filter(file_config: &Option<crate::config::Config>) -> tracing_subscriber::EnvFilter {
+    if std::env::var("RUST_LOG").is_ok() {
+        match tracing_subscriber::EnvFilter::try_from_default_env() {
+            Ok(filter) => filter,
+            Err(e) => {
+                tracing::debug!(
+                    target: "startup",
+                    error = %e,
+                    "RUST_LOG present but unparseable; defaulting filter to info"
+                );
+                tracing_subscriber::EnvFilter::new("info")
+            }
+        }
+    } else {
+        match file_config {
+            Some(config) => {
+                let level = config.logging.level.trim();
+                if level.is_empty() {
+                    tracing_subscriber::EnvFilter::new("info")
+                } else {
+                    match tracing_subscriber::EnvFilter::try_new(level) {
+                        Ok(filter) => filter,
+                        Err(e) => {
+                            tracing::debug!(
+                                target: "startup",
+                                error = %e,
+                                level,
+                                "Configured logging.level unparseable; defaulting filter to info"
+                            );
+                            tracing_subscriber::EnvFilter::new("info")
+                        }
+                    }
+                }
+            }
+            None => tracing_subscriber::EnvFilter::new("info"),
+        }
+    }
+}
+
 /// Store the type-erased filter applier built from a reloading subscriber's
 /// handle (Architecture §29.21). The handle's `modify` is fallible (poisoned
 /// or gone locks) and directive parsing is fallible; both failures surface as
@@ -144,12 +251,16 @@ pub fn apply_log_level(level: &str) -> Result<(), String> {
     }
 }
 
-/// Apply the logging settings from the loaded external configuration.
+/// Record the logging settings from the loaded external configuration.
 ///
-/// The process starts with the environment-selected format so startup
-/// events are not lost. Once `config/robot.json` has been loaded, this
-/// function makes its `logging` category authoritative (Chapter 31:
-/// logging supports structured formats suitable for automated analysis).
+/// The subscriber's output format is fixed when [`init_logging`] installs it
+/// (external config file authoritative, `ROBOT_LOG_JSON` fallback, plain
+/// default) and cannot change afterwards -- the tracing global subscriber is
+/// immutable once set. This function emits the startup observability event
+/// asserting the effective format and level (Chapter 31: logging supports
+/// structured formats suitable for automated analysis). The live filter level
+/// is swapped separately through [`apply_log_level`] (Architecture §29.21
+/// hot reload).
 pub fn apply_logging_config(json_mode: bool) {
     if !LOGGING_INITIALIZED.load(std::sync::atomic::Ordering::SeqCst) {
         init_logging();
