@@ -58,8 +58,9 @@ impl Planner {
     /// Attach the database backing durable PlanningState persistence and
     /// checkpoint recovery.
     ///
-    /// Live callers: `setup_planner_workflow_acp` (MCP planner) and the
-    /// bootstrap PlanningInit step (`crate::deployment::run_bootstrap`).
+    /// Live caller: `setup_planner_workflow_acp` (MCP planner, called from
+    /// App::new). The bootstrap PlanningInit step validates the resulting
+    /// planner instead of re-wiring it.
     pub fn set_database(&mut self, database: Arc<crate::database::sqlite::SqliteDatabase>) {
         self.database = Some(database);
     }
@@ -69,8 +70,9 @@ impl Planner {
     /// persistent planning state"). Returns the number of restored plan
     /// checkpoints; 0 when no database is wired or nothing was persisted.
     ///
-    /// Live callers: `setup_planner_workflow_acp` and the bootstrap
-    /// PlanningInit step — both at startup, before any plan tool runs.
+    /// Live caller: `setup_planner_workflow_acp` — at startup, before any
+    /// plan tool runs. The bootstrap PlanningInit step validates the restored
+    /// planner instead of restoring state a second time.
     pub async fn restore_persisted_state(&self) -> Result<usize> {
         let conn = match &self.database {
             Some(database) => database.connection()?,

@@ -26,5 +26,5 @@ pub use paths::PathManager;
 pub use plugins::{PluginInfo, PluginManager};
 pub use recovery::RecoveryManager;
 pub use shutdown::graceful_shutdown;
-pub use types::{BootstrapResult, BootstrapStep, DeploymentError};
+pub use types::{BootstrapInputs, BootstrapResult, BootstrapStep, DeploymentError};
 pub use updates::{UpdateInfo, UpdateManager};

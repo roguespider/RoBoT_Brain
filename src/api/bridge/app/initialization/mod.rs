@@ -275,8 +275,11 @@ impl App {
         // Initialize BackgroundWorkerSystem and wire WorkerSupervisor scheduling
         // (Architecture §23.7: workers SHALL be scheduled with Immediate/Scheduled/ResourceBased modes).
         // Wire initial maintenance and learning tasks into the supervisor.
+        // Supervisor capacity is config-driven (Chapter 31):
+        // Config::max_concurrent_workers, validated to be >= 1 at bootstrap.
         let worker_system_start = std::time::Instant::now();
-        let mut worker_system = BackgroundWorkerSystem::new();
+        let mut worker_system =
+            BackgroundWorkerSystem::with_capacity(config.max_concurrent_workers);
         worker_system.start_workers(&database);
 
         // Submit initial scheduled tasks per Architecture §23.7.
@@ -533,9 +536,19 @@ impl App {
         let run_start = std::time::Instant::now();
 
         // Run deployment bootstrap verification (Architecture Chapter 31).
-        // Verifies all initialization steps completed successfully, using
-        // the configuration loaded at startup.
-        match crate::deployment::run_bootstrap(&self.config).await {
+        // Threads the components App::new already built into a validation-only
+        // pass, using the configuration loaded at startup: run_bootstrap
+        // observes them instead of re-creating second instances (one DB
+        // handle, one worker system in the running server).
+        let bootstrap_inputs = crate::deployment::BootstrapInputs {
+            database: self.mcp_context.database.clone(),
+            worker_system: &self.worker_system,
+            permanent_memory: self.mcp_context.permanent_memory.clone(),
+            experience_bus: self.mcp_context.bus.clone(),
+            experience_coordinator: self.mcp_context.coordinator.clone(),
+            planner: self.mcp_context.planner.clone(),
+        };
+        match crate::deployment::run_bootstrap(&self.config, &bootstrap_inputs).await {
             Ok(boot) => {
                 tracing::info!(
                     target: "startup",
@@ -543,6 +556,10 @@ impl App {
                     failed_steps = ?boot.failed_steps,
                     "Deployment bootstrap verified"
                 );
+                // Hybrid components: bootstrap created the only instance of
+                // each; retain them in the App so they are live, not orphaned.
+                self.execution_scheduler = boot.execution;
+                self.coordination_orchestrator = boot.orchestrator;
             }
             Err(e) => {
                 tracing::warn!(

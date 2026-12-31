@@ -240,6 +240,14 @@ pub struct Config {
     pub learning_enabled: bool,
     pub planning_enabled: bool,
     pub workers_enabled: bool,
+    /// Maximum number of concurrently running background workers.
+    ///
+    /// Threads into [`crate::scheduler::WorkerSupervisor`]'s capacity at
+    /// startup. Defaults to
+    /// [`crate::scheduler::DEFAULT_MAX_CONCURRENT_WORKERS`], matching the
+    /// `max_concurrent_workers` value seeded by the configuration table
+    /// migration; an external `config/robot.json` may override it.
+    pub max_concurrent_workers: usize,
     /// Runtime category (Chapter 31).
     pub runtime: RuntimeConfig,
     /// Database category (Chapter 31).
@@ -275,6 +283,7 @@ impl Default for Config {
             learning_enabled: true,
             planning_enabled: true,
             workers_enabled: true,
+            max_concurrent_workers: crate::scheduler::DEFAULT_MAX_CONCURRENT_WORKERS,
             runtime: RuntimeConfig::default(),
             database: DatabaseConfig::default(),
             ai_models: AiModelsConfig::default(),
@@ -409,6 +418,9 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
     }
     if config.runtime.max_concurrency == 0 {
         return Err("runtime.max_concurrency must be greater than zero".to_string());
+    }
+    if config.max_concurrent_workers == 0 {
+        return Err("max_concurrent_workers must be greater than zero".to_string());
     }
     Ok(())
 }

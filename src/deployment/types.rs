@@ -1,11 +1,12 @@
 //! Deployment bootstrap types (Architecture Chapter 31).
 //!
 //! Core data types for the deployment lifecycle: the ordered list of
-//! bootstrap steps ([`BootstrapStep`]), the aggregate bootstrap result
-//! ([`BootstrapResult`] — completed/failed step names plus references to
-//! all initialized subsystems so the caller can wire them into the App
-//! lifecycle), and the deployment error type shared by bootstrap and
-//! graceful shutdown ([`DeploymentError`]).
+//! bootstrap steps ([`BootstrapStep`]), the inputs carrier threading the
+//! App-owned components into the validation pass ([`BootstrapInputs`]), the
+//! aggregate bootstrap result ([`BootstrapResult`] — completed/failed step
+//! names plus the hybrid components bootstrap creates and the caller must
+//! consume), and the deployment error type shared by bootstrap and graceful
+//! shutdown ([`DeploymentError`]).
 
 /// Bootstrap steps. Per Architecture Chapter 31: DB, storage, memory, config, workers, health checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,31 +50,45 @@ impl BootstrapStep {
     }
 }
 
-/// Bootstrap result — contains completed/failed step names plus references to
-/// all initialized subsystems so the caller can wire them into the App lifecycle.
-/// Per Architecture §31: bootstrap SHALL return initialized subsystems,
-/// not just step names.
+/// The real components the App owns, threaded into the bootstrap validation
+/// pass so [`crate::deployment::run_bootstrap`] observes them instead of
+/// re-creating second instances. `App::run` builds this from `self` and
+/// `self.mcp_context`; every field here has exactly one live owner (the App)
+/// and the bootstrap steps only validate it.
+pub struct BootstrapInputs<'a> {
+    /// The single database handle owned by the App (McpContext.database,
+    /// created once by `initialization::db::init_database`).
+    pub database: std::sync::Arc<crate::database::sqlite::SqliteDatabase>,
+    /// The single background worker system owned by the App (App.worker_system,
+    /// started by App::new). Validated via `check_health`, never re-created.
+    pub worker_system: &'a crate::workers::BackgroundWorkerSystem,
+    /// The App's permanent memory store (McpContext.permanent_memory).
+    pub permanent_memory: std::sync::Arc<crate::memory::PermanentMemory>,
+    /// The App's experience event bus (McpContext.bus).
+    pub experience_bus: std::sync::Arc<crate::experience::bus::ExperienceBus>,
+    /// The App's experience coordinator (McpContext.coordinator).
+    pub experience_coordinator:
+        std::sync::Arc<crate::experience::coordinator::ExperienceCoordinator>,
+    /// The App's planner (McpContext.planner).
+    pub planner: std::sync::Arc<crate::planning::engine::Planner>,
+}
+
+/// Bootstrap result — completed/failed step names plus the hybrid components
+/// that `run_bootstrap` creates and the caller (`App::run`) must consume.
+/// Components the App already owns (database, worker system, memory, planner,
+/// experience stack) are NOT part of this result: bootstrap validates them via
+/// [`BootstrapInputs`] instead of re-creating them.
 #[derive(Default)]
 pub struct BootstrapResult {
     pub completed_steps: Vec<String>,
     pub failed_steps: Vec<String>,
-    /// Initialized database connection.
-    pub database: Option<std::sync::Arc<crate::database::sqlite::SqliteDatabase>>,
-    /// Initialized memory store.
-    pub memory: Option<crate::memory::PermanentMemory>,
-    /// Initialized background worker system with actual workers running.
-    pub workers: Option<crate::workers::BackgroundWorkerSystem>,
-    /// Initialized experience coordinator.
-    pub experience: Option<crate::experience::coordinator::ExperienceCoordinator>,
-    /// Learning subsystem initialized.
-    pub learning_initialized: bool,
-    /// Initialized planning engine.
-    pub planner: Option<crate::planning::engine::Planner>,
-    /// Initialized execution scheduler.
+    /// Execution scheduler built by the ExecutionInit step. App::new owns no
+    /// execution scheduler, so bootstrap creates the only instance; `App::run`
+    /// retains it in the App (live, not orphaned).
     pub execution: Option<crate::execution::scheduler::ExecutionScheduler>,
-    /// Initialized communication event bus.
-    pub event_bus: Option<std::sync::Arc<crate::conversation::communication::events::EventBus>>,
-    /// Initialized coordination orchestrator.
+    /// Coordination orchestrator built by the CoordinationInit step (wrapping
+    /// the CommunicationInit event bus — exactly one live bus). App::new owns
+    /// no orchestrator, so `App::run` retains it in the App.
     pub orchestrator: Option<crate::common::coordination::Orchestrator>,
 }
 

@@ -1,21 +1,30 @@
 //! Deployment bootstrap sequence (Architecture Chapter 31).
 //!
-//! [`run_bootstrap`] initializes all subsystems in the correct order and
-//! returns the initialized instances ([`BootstrapResult`]) so the caller can
-//! wire them into the App lifecycle. The private helpers in this module
-//! persist each step duration to the `metrics` table and record architecture
-//! trace rows (deployment lifecycle audit).
+//! [`run_bootstrap`] is a validation-only pass over the components `App::new`
+//! already built: it observes the real components threaded in through
+//! [`BootstrapInputs`] (exactly one database handle, one worker system, one
+//! memory store, one experience stack, one planner) instead of re-creating
+//! second instances. The hybrid components no other production code owns
+//! (execution scheduler, conversation event bus, coordination orchestrator)
+//! are created here as the only instance and returned through
+//! [`BootstrapResult`] for `App::run` to retain in the App. The private
+//! helpers in this module persist each step duration to the `metrics` table
+//! and record architecture trace rows (deployment lifecycle audit).
 
-use crate::deployment::types::{BootstrapResult, BootstrapStep, DeploymentError};
+use crate::deployment::types::{BootstrapInputs, BootstrapResult, BootstrapStep, DeploymentError};
 
 /// Run bootstrap sequence (async-compatible).
-/// Per Architecture Chapter 31: initializes all subsystems in order and returns
-/// the initialized instances so the caller can wire them into the App lifecycle.
+/// Per Architecture Chapter 31: validates all subsystems in order over the
+/// components the App already built and returns the hybrid components the
+/// caller must consume ([`BootstrapResult`]).
 ///
 /// `config` is the configuration loaded by the caller (Chapter 31,
 /// "Configuration Management"): configuration is external to the
 /// application, so bootstrap validates the loaded config rather than
-/// loading it again.
+/// loading it again. `inputs` carries the real components `App::new` owns
+/// (database handle, worker system, permanent memory, experience bus and
+/// coordinator, planner); the steps validate them instead of creating
+/// duplicates.
 ///
 /// Every step is timed (Bootstrap Manager, "Initialization timing"): the
 /// duration is emitted as a `startup`-target tracing event, persisted to the
@@ -23,6 +32,7 @@ use crate::deployment::types::{BootstrapResult, BootstrapStep, DeploymentError};
 /// an architecture trace row (deployment lifecycle audit).
 pub async fn run_bootstrap(
     config: &crate::config::Config,
+    inputs: &BootstrapInputs<'_>,
 ) -> Result<BootstrapResult, DeploymentError> {
     let steps = [
         BootstrapStep::DatabaseInit,
@@ -41,6 +51,10 @@ pub async fn run_bootstrap(
         BootstrapStep::CoordinationInit,
     ];
     let mut result = BootstrapResult::default();
+    // CommunicationInit creates the one and only conversation EventBus; the
+    // CoordinationInit step (next in order) wraps it into the Orchestrator so
+    // exactly one live bus exists in the running server.
+    let mut communication_bus: Option<crate::conversation::communication::events::EventBus> = None;
     let bootstrap_start = std::time::Instant::now();
 
     for step in &steps {
@@ -48,18 +62,24 @@ pub async fn run_bootstrap(
         let step_name = step.name();
         match *step {
             BootstrapStep::DatabaseInit => {
-                // Initialize SQLite database connection (Architecture §21).
-                match crate::database::sqlite::SqliteDatabase::initialize() {
-                    Ok(db) => {
-                        let db_arc = std::sync::Arc::new(db);
+                // VALIDATION over the App-owned component (owner: App::new via
+                // initialization::db::init_database): the single SqliteDatabase
+                // handle is threaded in through BootstrapInputs; this step
+                // verifies the connection is alive instead of opening a second
+                // one (Architecture §21).
+                let probe = inputs.database.connection().and_then(|conn| {
+                    conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
+                        .map_err(anyhow::Error::from)
+                });
+                match probe {
+                    Ok(value) => {
                         tracing::info!(
                             target: "database",
-                            "Database initialized successfully at {}",
-                            db_arc.path().to_string_lossy()
+                            "Database connection verified at {} (probe={})",
+                            inputs.database.path().to_string_lossy(),
+                            value
                         );
                         result.completed_steps.push(step_name.to_string());
-                        // Store the Arc so other steps can reuse it.
-                        result.database = Some(db_arc);
                     }
                     Err(e) => {
                         let msg = format!("Database init failed: {}", e);
@@ -82,8 +102,8 @@ pub async fn run_bootstrap(
                     ("Archive", "memory"),
                     ("Operational", "system_metadata"),
                 ];
-                // Use the shared database connection from DatabaseInit.
-                if let Some(conn) = result.database.as_ref().and_then(|db| db.connection().ok()) {
+                // Use the App-owned database connection threaded in through inputs.
+                if let Ok(conn) = inputs.database.connection() {
                     for (layer_name, table_name) in layer_table_map {
                         let exists = conn
                             .query_row(
@@ -116,17 +136,17 @@ pub async fn run_bootstrap(
                 result.completed_steps.push(step_name.to_string());
             }
             BootstrapStep::MemoryInit => {
-                // Initialize permanent memory store and retain it for the caller.
-                // Per Architecture §14: memory hierarchy SHALL be initialized during bootstrap.
-                let memory = crate::memory::PermanentMemory::new(100);
-                let store_type = std::any::type_name_of_val(&memory);
+                // VALIDATION over the App-owned component (owner: App::new via
+                // memory_scheduler, surfaced as McpContext.permanent_memory):
+                // the single PermanentMemory is threaded in through
+                // BootstrapInputs; this step verifies it is present instead of
+                // creating a second store (Architecture §14).
+                let store_type = std::any::type_name_of_val(inputs.permanent_memory.as_ref());
                 tracing::info!(
                     target: "memory",
-                    "Memory store initialized (type: {})",
+                    "Memory store verified (type: {})",
                     store_type
                 );
-                // Retain the memory instance (don't drop it).
-                result.memory = Some(memory);
                 result.completed_steps.push(step_name.to_string());
             }
             BootstrapStep::ConfigInit => {
@@ -159,111 +179,95 @@ pub async fn run_bootstrap(
                 // Persist the feature flags and the active runtime profile to
                 // the configuration table (spec Appendix B) so runtime
                 // overrides have a durable record. Best-effort: a persistence
-                // failure is logged, never fatal to bootstrap.
-                if let Some(db) = result.database.as_ref() {
-                    match db.connection() {
-                        Ok(conn) => {
-                            let flags: [(&str, bool, &str); 4] = [
-                                (
-                                    "feature_memory",
-                                    config.memory_enabled,
-                                    "Memory subsystem enable flag",
-                                ),
-                                (
-                                    "feature_learning",
-                                    config.learning_enabled,
-                                    "Learning subsystem enable flag",
-                                ),
-                                (
-                                    "feature_planning",
-                                    config.planning_enabled,
-                                    "Planning subsystem enable flag",
-                                ),
-                                (
-                                    "feature_workers",
-                                    config.workers_enabled,
-                                    "Workers subsystem enable flag",
-                                ),
-                            ];
-                            for (key, enabled, description) in flags {
-                                if let Err(e) = crate::database::repositories::upsert_configuration(
-                                    &conn,
-                                    key,
-                                    if enabled { "true" } else { "false" },
-                                    Some("feature_flags"),
-                                    Some(description),
-                                ) {
-                                    tracing::warn!(
-                                        target: "startup",
-                                        "Failed to persist configuration key '{key}': {e}"
-                                    );
-                                }
-                            }
+                // failure is logged, never fatal to bootstrap. The connection
+                // is the App-owned database threaded in through inputs.
+                match inputs.database.connection() {
+                    Ok(conn) => {
+                        let flags: [(&str, bool, &str); 4] = [
+                            (
+                                "feature_memory",
+                                config.memory_enabled,
+                                "Memory subsystem enable flag",
+                            ),
+                            (
+                                "feature_learning",
+                                config.learning_enabled,
+                                "Learning subsystem enable flag",
+                            ),
+                            (
+                                "feature_planning",
+                                config.planning_enabled,
+                                "Planning subsystem enable flag",
+                            ),
+                            (
+                                "feature_workers",
+                                config.workers_enabled,
+                                "Workers subsystem enable flag",
+                            ),
+                        ];
+                        for (key, enabled, description) in flags {
                             if let Err(e) = crate::database::repositories::upsert_configuration(
                                 &conn,
-                                "runtime_profile",
-                                &format!("{:?}", config.profile),
-                                Some("runtime_overrides"),
-                                Some("Active runtime profile"),
+                                key,
+                                if enabled { "true" } else { "false" },
+                                Some("feature_flags"),
+                                Some(description),
                             ) {
                                 tracing::warn!(
                                     target: "startup",
-                                    "Failed to persist runtime_profile configuration: {e}"
+                                    "Failed to persist configuration key '{key}': {e}"
                                 );
                             }
                         }
-                        Err(e) => {
+                        if let Err(e) = crate::database::repositories::upsert_configuration(
+                            &conn,
+                            "runtime_profile",
+                            &format!("{:?}", config.profile),
+                            Some("runtime_overrides"),
+                            Some("Active runtime profile"),
+                        ) {
                             tracing::warn!(
                                 target: "startup",
-                                "Configuration persistence skipped: database connection failed: {e}"
+                                "Failed to persist runtime_profile configuration: {e}"
                             );
                         }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "startup",
+                            "Configuration persistence skipped: database connection failed: {e}"
+                        );
                     }
                 }
                 result.completed_steps.push(step_name.to_string());
             }
             BootstrapStep::WorkersInit => {
-                // Initialize background worker system and start all enabled workers.
-                // Per Architecture Chapter 23: workers SHALL be started during bootstrap.
-                // Workers are retained so they keep running during the application lifetime.
-                let mut worker_system = crate::workers::BackgroundWorkerSystem::new();
-                if let Some(ref db) = result.database {
-                    worker_system.start_workers(db);
-                } else {
-                    let msg = "WorkersInit: database not available".to_string();
-                    tracing::error!(target: "runtime", "{msg}");
-                    result.failed_steps.push(msg.clone());
-                    return Err(DeploymentError::InitFailed(msg));
-                }
-                let health = worker_system.check_health();
+                // VALIDATION over the App-owned component (owner: App::new,
+                // which builds AND starts the single BackgroundWorkerSystem at
+                // initialization/mod.rs): this step verifies worker health
+                // instead of creating and starting a duplicate worker set
+                // (Architecture Chapter 23). The App's workers keep running
+                // for the application lifetime.
+                let health = inputs.worker_system.check_health();
                 let active_count = health.len();
                 tracing::info!(
                     target: "runtime",
-                    "Workers initialized: {} active workers",
+                    "Workers verified: {} active workers",
                     active_count
                 );
-                // Retain the worker system (don't drop it).
-                result.workers = Some(worker_system);
                 result.completed_steps.push(step_name.to_string());
             }
             BootstrapStep::HealthChecksInit => {
                 // Run initial health checks on all initialized subsystems.
                 // Per Architecture Chapter 31: health checks SHALL verify
                 // that all critical subsystems are operational.
-                // Verify database connection is healthy.
-                if let Some(ref db) = result.database {
-                    let path = db.path().to_string_lossy().to_string();
-                    tracing::info!(
-                        target: "diagnostics",
-                        "Health check: database healthy at {}",
-                        path
-                    );
-                } else {
-                    let msg = "Health check: database not initialized".to_string();
-                    tracing::error!(target: "diagnostics", "{msg}");
-                    result.failed_steps.push(msg.clone());
-                    return Err(DeploymentError::InitFailed(msg));
-                }
+                // Verify the App-owned database connection is healthy.
+                let path = inputs.database.path().to_string_lossy().to_string();
+                tracing::info!(
+                    target: "diagnostics",
+                    "Health check: database healthy at {}",
+                    path
+                );
                 // Verify config is valid (the configuration loaded by the
                 // caller; Chapter 31: configuration is external to the
                 // application).
@@ -274,21 +278,16 @@ pub async fn run_bootstrap(
                     return Err(DeploymentError::InitFailed(msg));
                 }
                 tracing::info!(target: "diagnostics", "Health check: configuration valid");
-                // Verify worker system is responsive.
-                let all_healthy = match &result.workers {
-                    Some(ws) => {
-                        let health = ws.check_health();
-                        health.values().all(|s| {
-                            matches!(
-                                s,
-                                crate::workers::WorkerStatus::Running
-                                    | crate::workers::WorkerStatus::Idle
-                                    | crate::workers::WorkerStatus::Processing
-                            )
-                        })
-                    }
-                    None => false,
-                };
+                // Verify the App-owned worker system is responsive.
+                let health = inputs.worker_system.check_health();
+                let all_healthy = health.values().all(|s| {
+                    matches!(
+                        s,
+                        crate::workers::WorkerStatus::Running
+                            | crate::workers::WorkerStatus::Idle
+                            | crate::workers::WorkerStatus::Processing
+                    )
+                });
                 if all_healthy {
                     tracing::info!(target: "diagnostics", "Health check: workers healthy");
                 } else {
@@ -300,21 +299,20 @@ pub async fn run_bootstrap(
                 result.completed_steps.push(step_name.to_string());
             }
             BootstrapStep::ExperienceInit => {
-                // Initialize experience coordinator and retain it.
-                // Per Architecture §9: experience engine SHALL be initialized during bootstrap.
-                let scorer = crate::experience::scorer::ExperienceScorer::new();
-                let bus = std::sync::Arc::new(crate::experience::bus::ExperienceBus::new());
-                let metrics =
-                    std::sync::Arc::new(crate::experience::metrics::MetricsCollector::new());
-                let coordinator = crate::experience::coordinator::ExperienceCoordinator::new(
-                    scorer, bus, metrics,
-                );
+                // VALIDATION over the App-owned components (owner: App::new via
+                // initialization::core::build_core, which builds the single
+                // ExperienceCoordinator/ExperienceBus/MetricsCollector stack):
+                // this step verifies the coordinator and bus are present instead
+                // of creating a duplicate stack (Architecture §9).
+                let coordinator_type =
+                    std::any::type_name_of_val(inputs.experience_coordinator.as_ref());
+                let subscriber_count = inputs.experience_bus.subscriber_count();
                 tracing::info!(
                     target: "learning",
-                    "Experience coordinator initialized with scorer, bus, metrics"
+                    "Experience coordinator verified (type: {}), experience bus subscriber_count={}",
+                    coordinator_type,
+                    subscriber_count
                 );
-                // Retain the coordinator (don't drop it).
-                result.experience = Some(coordinator);
                 result.completed_steps.push(step_name.to_string());
             }
             BootstrapStep::LearningInit => {
@@ -326,12 +324,10 @@ pub async fn run_bootstrap(
                 let patterns = crate::learning::patterns::detect_patterns(&empty_experiences, 2);
                 // update_confidence persists through confidence_history; the
                 // connection is opened the same way StorageInit opens it.
-                // DatabaseInit runs first and aborts bootstrap on failure, so
-                // result.database is Some here in normal operation; the None
-                // branch reports the failure honestly instead of silently
+                // The App-owned database is threaded in through BootstrapInputs;
+                // a failed connection is reported honestly instead of silently
                 // accepting a no-op update.
-                let confidence = match result.database.as_ref().and_then(|db| db.connection().ok())
-                {
+                let confidence = match inputs.database.connection().ok() {
                     Some(conn) => {
                         crate::learning::confidence::update_confidence(&conn, "init", 0.5)
                     }
@@ -345,77 +341,53 @@ pub async fn run_bootstrap(
                     patterns.len(),
                     confidence
                 );
-                // Mark learning as initialized (patterns are computed).
-                result.learning_initialized = true;
                 tracing::info!(target: "learning", "Learning subsystem initialized");
                 result.completed_steps.push(step_name.to_string());
             }
             BootstrapStep::PlanningInit => {
-                // Initialize planner engine and retain it.
-                // Per Architecture §11: planning engine SHALL be initialized during bootstrap.
-                let metrics =
-                    std::sync::Arc::new(crate::experience::metrics::MetricsCollector::new());
-                let mut planner = crate::planning::engine::Planner::new(metrics);
-                // Wire durable PlanningState persistence and restore any
-                // persisted state (spec design principle: long-running
-                // objectives survive across sessions through persistent
-                // planning state).
-                if let Some(ref database) = result.database {
-                    planner.set_database(database.clone());
-                    match planner.restore_persisted_state().await {
-                        Ok(checkpoint_count) => tracing::info!(
-                            target: "planning",
-                            checkpoints = checkpoint_count,
-                            "Persisted planning state restored"
-                        ),
-                        Err(e) => {
-                            tracing::warn!(target: "planning", "Planning state restore failed: {e}");
-                        }
-                    }
-                }
-                // get_policy() is async — await it directly since we are now async-compatible
-                let policy = planner.get_policy().await;
+                // VALIDATION over the App-owned component (owner: App::new via
+                // workflow_acp::setup_planner_workflow_acp, which builds the
+                // single Planner, wires its database, and restores persisted
+                // state): this step verifies the planner is responsive instead
+                // of creating a duplicate engine (Architecture §11).
+                let policy = inputs.planner.get_policy().await;
                 tracing::debug!(target: "planning", "Planner policy: {:?}", policy);
-                tracing::info!(target: "planning", "Planner engine initialized: policy loaded");
-                // Retain the planner (don't drop it).
-                result.planner = Some(planner);
+                tracing::info!(target: "planning", "Planner engine verified: policy loaded");
                 result.completed_steps.push(step_name.to_string());
             }
             BootstrapStep::ExecutionInit => {
-                // Initialize execution scheduler and graph with durable DB persistence.
-                // Per Architecture §12.24: checkpoints SHALL be durable.
+                // HYBRID (App::new owns no ExecutionScheduler): bootstrap creates
+                // the only instance; it is retained through BootstrapResult and
+                // App::run stores it in the App (live, not orphaned). Checkpoints
+                // are durable via the App-owned database threaded in through
+                // inputs (Architecture §12.24).
                 let graph = crate::execution::graph::ExecutionGraph::new();
                 let mut scheduler = crate::execution::scheduler::ExecutionScheduler::new(graph, 2);
-                // Wire database for durable checkpoint persistence.
-                if let Some(ref db) = result.database {
-                    scheduler.database = Some(db.clone());
-                    tracing::info!(
-                        target: "runtime",
-                        "Execution scheduler wired with durable DB persistence"
-                    );
-                }
+                // Wire the App-owned database for durable checkpoint persistence.
+                scheduler.database = Some(inputs.database.clone());
+                tracing::info!(
+                    target: "runtime",
+                    "Execution scheduler wired with durable DB persistence"
+                );
                 // Build a REAL task graph from the durable objective queue:
                 // one node per goal, edges from AgentGoal.dependencies (spec
                 // PlanningState.task_graph "shared with the Execution Engine").
                 // This makes bootstrap scheduling non-inert.
-                let synced_goals = match result.database.as_ref() {
-                    Some(db) => {
-                        let db_path = db.path().display().to_string();
-                        match crate::scheduler::cooboploop::queue::ObjectiveQueue::open(&db_path) {
-                            Ok(mut queue) => match queue.reload() {
-                                Ok(()) => scheduler.sync_graph_from_goals(&queue.goals),
-                                Err(e) => {
-                                    tracing::warn!(target: "runtime", "Objective queue reload failed: {e}");
-                                    0
-                                }
-                            },
-                            Err(e) => {
-                                tracing::warn!(target: "runtime", "Objective queue open failed: {e}");
-                                0
-                            }
+                let db_path = inputs.database.path().display().to_string();
+                let synced_goals = match crate::scheduler::cooboploop::queue::ObjectiveQueue::open(
+                    &db_path,
+                ) {
+                    Ok(mut queue) => match queue.reload() {
+                        Ok(()) => scheduler.sync_graph_from_goals(&queue.goals),
+                        Err(e) => {
+                            tracing::warn!(target: "runtime", "Objective queue reload failed: {e}");
+                            0
                         }
+                    },
+                    Err(e) => {
+                        tracing::warn!(target: "runtime", "Objective queue open failed: {e}");
+                        0
                     }
-                    None => 0,
                 };
                 // Non-destructive initialization: recovers durable checkpoints
                 // for each job via load_checkpoint.
@@ -432,7 +404,7 @@ pub async fn run_bootstrap(
                     tracked_statuses = scheduler.get_status().len(),
                     "Execution scheduler initialized with real objective-queue task graph (concurrency 2)"
                 );
-                // Retain the scheduler (don't drop it).
+                // Retain the scheduler (the only instance; App::run stores it in the App).
                 result.execution = Some(scheduler);
                 result.completed_steps.push(step_name.to_string());
             }
@@ -474,8 +446,10 @@ pub async fn run_bootstrap(
                 result.completed_steps.push(step_name.to_string());
             }
             BootstrapStep::CommunicationInit => {
-                // Initialize event bus for inter-subsystem communication.
-                // Per Architecture §15 (Agent Communication Architecture).
+                // HYBRID (App::new owns no conversation EventBus): bootstrap
+                // creates the only instance. The CoordinationInit step (next in
+                // order) wraps it into the Orchestrator, so exactly one live bus
+                // exists in the running server (Architecture §15).
                 let event_bus = crate::conversation::communication::events::EventBus::default();
                 let subscriber_count = event_bus.subscribers.len();
                 tracing::info!(
@@ -483,21 +457,23 @@ pub async fn run_bootstrap(
                     subscriber_count,
                     "Communication subsystem initialized with EventBus"
                 );
-                // Retain the event bus.
-                result.event_bus = Some(std::sync::Arc::new(event_bus));
+                communication_bus = Some(event_bus);
                 result.completed_steps.push(step_name.to_string());
             }
             BootstrapStep::CoordinationInit => {
-                // Initialize the cognitive orchestrator that routes events and decisions.
-                // Per Architecture §16 (Cognitive Coordination Layer).
-                let orchestrator = crate::common::coordination::Orchestrator::default();
+                // HYBRID (App::new owns no Orchestrator): bootstrap creates the
+                // only instance, wrapping the CommunicationInit event bus so
+                // exactly one live bus exists. App::run stores the orchestrator
+                // in the App (live, not orphaned; Architecture §16).
+                let event_bus = communication_bus.take().unwrap_or_default();
+                let orchestrator = crate::common::coordination::Orchestrator { event_bus };
                 let has_event_bus = !orchestrator.event_bus.subscribers.is_empty();
                 tracing::info!(
                     target: "runtime",
                     has_event_bus,
                     "Coordination subsystem initialized with Orchestrator"
                 );
-                // Retain the orchestrator.
+                // Retain the orchestrator (the only instance; App::run stores it in the App).
                 result.orchestrator = Some(orchestrator);
                 result.completed_steps.push(step_name.to_string());
             }
@@ -511,8 +487,8 @@ pub async fn run_bootstrap(
             duration_ms,
             "Bootstrap step completed"
         );
-        record_bootstrap_metric(&result, step_name, duration_ms);
-        if let Err(e) = record_bootstrap_trace(&result, step_name, duration_ms).await {
+        record_bootstrap_metric(&inputs.database, step_name, duration_ms);
+        if let Err(e) = record_bootstrap_trace(&inputs.database, step_name, duration_ms).await {
             tracing::warn!(target: "startup", "Failed to record bootstrap trace for {step_name}: {e}");
         }
     }
@@ -526,14 +502,16 @@ pub async fn run_bootstrap(
     }
 
     let total_duration_ms = bootstrap_start.elapsed().as_millis() as u64;
-    record_bootstrap_metric(&result, "bootstrap_total", total_duration_ms);
+    record_bootstrap_metric(&inputs.database, "bootstrap_total", total_duration_ms);
     tracing::info!(
         target: "startup",
         "Bootstrap complete: {} step(s) succeeded, {} step(s) failed",
         result.completed_steps.len(),
         result.failed_steps.len()
     );
-    if let Err(e) = record_bootstrap_trace(&result, "bootstrap_complete", total_duration_ms).await {
+    if let Err(e) =
+        record_bootstrap_trace(&inputs.database, "bootstrap_complete", total_duration_ms).await
+    {
         tracing::warn!(
             target: "startup",
             "Failed to record bootstrap completion trace: {e}"
@@ -542,14 +520,15 @@ pub async fn run_bootstrap(
     Ok(result)
 }
 
-/// Persist a bootstrap step duration to the `metrics` table when a database
-/// connection is available. Best-effort: metrics bookkeeping never fails
+/// Persist a bootstrap step duration to the `metrics` table using the
+/// App-owned database handle. Best-effort: metrics bookkeeping never fails
 /// bootstrap, failures are logged.
-fn record_bootstrap_metric(result: &BootstrapResult, step: &str, duration_ms: u64) {
-    let Some(db) = result.database.as_ref() else {
-        return;
-    };
-    let Ok(conn) = db.connection() else {
+fn record_bootstrap_metric(
+    database: &std::sync::Arc<crate::database::sqlite::SqliteDatabase>,
+    step: &str,
+    duration_ms: u64,
+) {
+    let Ok(conn) = database.connection() else {
         tracing::debug!(target: "startup", "Bootstrap metric for {step} not persisted: no database connection");
         return;
     };
@@ -566,21 +545,17 @@ fn record_bootstrap_metric(result: &BootstrapResult, step: &str, duration_ms: u6
 }
 
 /// Record a bootstrap lifecycle event in the architecture trace
-/// (deployment audit, Architecture Chapter 31). When the database does not
-/// exist yet, the event is tracing-only by design.
+/// (deployment audit, Architecture Chapter 31) using the App-owned database
+/// handle.
 async fn record_bootstrap_trace(
-    result: &BootstrapResult,
+    database: &std::sync::Arc<crate::database::sqlite::SqliteDatabase>,
     step: &str,
     duration_ms: u64,
 ) -> anyhow::Result<()> {
-    let Some(db) = result.database.clone() else {
-        tracing::debug!(target: "startup", "Bootstrap trace for {step} is tracing-only: no database yet");
-        return Ok(());
-    };
     let function_name = format!("bootstrap.{step}");
     let data_flow = format!("duration_ms={duration_ms}");
     crate::common::principles::trace::record_trace(
-        &db,
+        database,
         &function_name,
         "deployment::run_bootstrap",
         "database",

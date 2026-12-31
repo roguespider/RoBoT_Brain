@@ -51,10 +51,26 @@ pub struct BackgroundWorkerSystem {
 }
 
 impl BackgroundWorkerSystem {
-    /// Create a new background worker system.
+    /// Create a new background worker system with the default supervisor
+    /// capacity ([`crate::scheduler::DEFAULT_MAX_CONCURRENT_WORKERS`],
+    /// applied via [`WorkerSupervisor::default`]).
     pub fn new() -> Self {
+        Self::with_supervisor(WorkerSupervisor::default())
+    }
+
+    /// Create a new background worker system whose supervisor enforces at
+    /// most `max_concurrent` concurrently running workers (Architecture
+    /// §23.4). Use this when the capacity comes from configuration
+    /// (`Config::max_concurrent_workers`).
+    pub fn with_capacity(max_concurrent: usize) -> Self {
+        Self::with_supervisor(WorkerSupervisor::new(max_concurrent))
+    }
+
+    /// Shared constructor: assemble the system around a prepared supervisor
+    /// so every entry point builds exactly one field list.
+    fn with_supervisor(supervisor: WorkerSupervisor) -> Self {
         Self {
-            supervisor: WorkerSupervisor::default(),
+            supervisor,
             memory_worker: MemoryWorker {
                 enabled: true,
                 priority: "normal".to_string(),

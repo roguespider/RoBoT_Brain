@@ -145,9 +145,18 @@ impl WorkerTask {
     }
 }
 
+/// Default maximum number of concurrently running workers for a
+/// [`WorkerSupervisor`].
+///
+/// Matches the `max_concurrent_workers` value seeded by the configuration
+/// table migration (`src/database/migrations/configuration.rs`) and satisfies
+/// Architecture §23.4: the supervisor must enforce a real limit rather than
+/// defaulting to zero (which would reject every submitted task).
+pub const DEFAULT_MAX_CONCURRENT_WORKERS: usize = 4;
+
 /// Worker supervisor managing worker lifecycle.
 /// Per Architecture §23.4 (Worker Supervisor) and §23.5 (Task Queue).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct WorkerSupervisor {
     /// Active tasks.
     tasks: std::collections::HashMap<String, WorkerTask>,
@@ -157,6 +166,12 @@ pub struct WorkerSupervisor {
     running_count: usize,
     /// Maximum concurrent workers.
     max_concurrent: usize,
+}
+
+impl Default for WorkerSupervisor {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_CONCURRENT_WORKERS)
+    }
 }
 
 impl WorkerSupervisor {

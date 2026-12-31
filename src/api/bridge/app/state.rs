@@ -91,6 +91,18 @@ pub struct App {
     /// with Immediate/Scheduled/ResourceBased modes.
     pub(crate) worker_system: BackgroundWorkerSystem,
 
+    /// Execution scheduler built by the bootstrap ExecutionInit step (hybrid
+    /// component: App::new owns no execution scheduler, so bootstrap creates
+    /// the only instance). Retained here so it is live, not orphaned; filled
+    /// in by `App::run` from the BootstrapResult.
+    pub(crate) execution_scheduler: Option<crate::execution::scheduler::ExecutionScheduler>,
+
+    /// Cognitive orchestrator built by the bootstrap CoordinationInit step
+    /// (hybrid component: App::new owns no orchestrator, so bootstrap creates
+    /// the only instance, wrapping the CommunicationInit event bus). Retained
+    /// here so it is live, not orphaned; filled in by `App::run`.
+    pub(crate) coordination_orchestrator: Option<crate::common::coordination::Orchestrator>,
+
     /// Unified Memory Engine: wraps WorkingMemory, PermanentMemory,
     /// MemoryHierarchy, ContradictionDetector, and ConfidenceSystem into
     /// a single API for the full memory lifecycle (retention, retrieval,

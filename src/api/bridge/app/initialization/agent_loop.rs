@@ -128,6 +128,10 @@ pub fn create_app(systems: AgentLoopSystems) -> App {
         context_engine: std::sync::Mutex::new(context_engine),
         storage: std::sync::Mutex::new(storage),
         worker_system,
+        // Hybrid bootstrap components: filled in by App::run from the
+        // BootstrapResult (bootstrap creates the only instance of each).
+        execution_scheduler: None,
+        coordination_orchestrator: None,
         memory_engine,
         config,
     }
