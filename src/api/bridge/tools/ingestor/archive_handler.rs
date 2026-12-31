@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::Result;
 use flate2::read::GzDecoder;
@@ -29,6 +30,10 @@ pub fn get_archive_temp_dir() -> PathBuf {
 /// Create a unique temp directory for archive extraction
 pub fn create_archive_temp_dir(archive_name: &str) -> PathBuf {
     let temp_base = get_archive_temp_dir();
+    // Resource management (Architecture Chapter 31 "Resource Management":
+    // "Temporary storage"): bound accumulated extraction temp storage to the
+    // configured `temp_storage_limit` before adding a new directory.
+    enforce_temp_storage_limit(&temp_base);
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or_else(
@@ -51,6 +56,130 @@ pub fn create_archive_temp_dir(archive_name: &str) -> PathBuf {
     let path = temp_base.join(folder_name);
     fs::create_dir_all(&path).ok();
     path
+}
+
+/// One extraction-directory candidate for quota enforcement.
+struct TempDirEntry {
+    /// Directory path under the temp base.
+    path: PathBuf,
+    /// Last-modified time when readable; entries without one sort oldest.
+    modified: Option<SystemTime>,
+    /// Combined size in bytes of the directory contents.
+    size_bytes: u64,
+}
+
+/// Total size in bytes of `path`: the file length for files, the recursive
+/// sum for directories. Symlinks contribute 0 bytes and are never followed:
+/// an extracted archive could contain a symlink loop, and following it would
+/// recurse without bound. Unreadable entries also contribute 0 — the quota
+/// bounds what can be measured, honestly.
+fn directory_size_bytes(path: &Path) -> u64 {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => 0,
+        Ok(metadata) if metadata.is_dir() => {
+            let mut total = 0u64;
+            if let Ok(entries) = fs::read_dir(path) {
+                for entry in entries.filter_map(|e| e.ok()) {
+                    total = total.saturating_add(directory_size_bytes(&entry.path()));
+                }
+            }
+            total
+        }
+        Ok(metadata) => metadata.len(),
+        Err(error) => {
+            tracing::debug!(
+                "Unreadable temp entry {} contributes 0 bytes to the quota: {error}",
+                path.display()
+            );
+            0
+        }
+    }
+}
+
+/// Enforce the configured `temp_storage_limit` (Architecture Chapter 31
+/// "Resource Management": "Temporary storage") on the archive-extraction
+/// temp base: prune oldest extraction directories (by last-modified time)
+/// until the combined size fits the quota.
+///
+/// The quota bounds accumulated temp storage across extractions. A single
+/// archive larger than the whole quota cannot be bounded before extraction
+/// (its expanded size is unknown until extracted); pruning happens
+/// check-before-write, so a new extraction directory is only created once
+/// the accumulated total fits.
+fn enforce_temp_storage_limit(temp_base: &Path) {
+    let limit_bytes =
+        crate::config::load_config(crate::config::RuntimeProfile::default()).temp_storage_limit;
+    let entries = match fs::read_dir(temp_base) {
+        Ok(entries) => entries,
+        Err(e) => {
+            // A missing or unreadable base means nothing to prune; the
+            // caller creates the directory next.
+            tracing::debug!(
+                "Archive temp base not enumerable for quota enforcement ({}): {e}",
+                temp_base.display()
+            );
+            return;
+        }
+    };
+    let mut dirs: Vec<TempDirEntry> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let path = e.path();
+            if path.is_dir() {
+                let modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
+                let size_bytes = directory_size_bytes(&path);
+                Some(TempDirEntry {
+                    path,
+                    modified,
+                    size_bytes,
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut total_bytes: u64 = dirs.iter().map(|entry| entry.size_bytes).sum();
+    if total_bytes <= limit_bytes {
+        return;
+    }
+    // Oldest first; entries without a readable timestamp sort first
+    // (Option ordering puts None before Some). SystemTime is Copy, so the
+    // key closure copies it out of the borrowed entry.
+    dirs.sort_by_key(|entry| entry.modified);
+    let mut pruned = 0u64;
+    let mut freed_bytes = 0u64;
+    for entry in dirs {
+        if total_bytes <= limit_bytes {
+            break;
+        }
+        match fs::remove_dir_all(&entry.path) {
+            Ok(()) => {
+                total_bytes = total_bytes.saturating_sub(entry.size_bytes);
+                pruned += 1;
+                freed_bytes = freed_bytes.saturating_add(entry.size_bytes);
+                tracing::debug!(
+                    "Pruned oldest archive extraction dir {} ({} bytes) to honor temp_storage_limit",
+                    entry.path.display(),
+                    entry.size_bytes
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "Failed to prune archive extraction dir {} for temp_storage_limit: {error}",
+                    entry.path.display()
+                );
+            }
+        }
+    }
+    if pruned > 0 {
+        tracing::info!(
+            target: "runtime",
+            pruned,
+            freed_bytes,
+            limit_bytes,
+            "Temp storage limit enforced: pruned oldest archive extraction dirs"
+        );
+    }
 }
 
 /// Delete empty folders recursively

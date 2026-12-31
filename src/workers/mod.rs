@@ -13,6 +13,7 @@ pub mod knowledge_worker;
 pub mod learning_worker;
 pub mod maintenance_worker;
 pub mod memory_worker;
+pub mod model_unloader_worker;
 pub mod queue;
 pub mod scheduler;
 pub mod supervisor;
@@ -26,6 +27,7 @@ pub use maintenance_worker::{
     MaintenanceResult, MaintenanceScheduler, MaintenanceStats, MaintenanceTaskType,
 };
 pub use memory_worker::MemoryWorker;
+pub use model_unloader_worker::ModelUnloaderWorker;
 pub use queue::BackgroundTask;
 pub use scheduler::{SchedulingMode, WorkerPriority, WorkerTask, recover_worker, schedule_task};
 pub use supervisor::{WorkerStatus, WorkerSupervisor};
@@ -51,6 +53,9 @@ pub struct BackgroundWorkerSystem {
     /// Continuous health monitor — Chapter 31 "Health Monitoring" signals on a
     /// dedicated thread, running without user activity.
     pub health_worker: HealthWorker,
+    /// Idle-model unloader — Chapter 31 "Resource Management" model idle
+    /// timeout, on a dedicated thread.
+    pub model_unloader_worker: ModelUnloaderWorker,
     /// Task queue.
     pub task_queue: Vec<BackgroundTask>,
 }
@@ -94,6 +99,7 @@ impl BackgroundWorkerSystem {
             },
             maintenance_scheduler: MaintenanceScheduler::new(),
             health_worker: HealthWorker::new(),
+            model_unloader_worker: ModelUnloaderWorker::new(),
             task_queue: Vec::new(),
         }
     }
@@ -254,6 +260,34 @@ impl BackgroundWorkerSystem {
                 );
             }
         }
+        if self.model_unloader_worker.enabled {
+            // Chapter 31 resource management: spawn the idle-model unloader
+            // loop thread, then record the coordination task. The scheduler's
+            // WorkerType enum lives outside this change set and has no model
+            // variant, so the task is tracked under MaintenanceWorker with a
+            // distinct task_id and payload identifying the unloader (same
+            // precedent as the health monitor above).
+            self.model_unloader_worker.start();
+            let task = WorkerTask::new(
+                "model-unloader-worker-001",
+                WorkerType::MaintenanceWorker,
+                serde_json::json!({"action": "start", "worker": "model_unloader"}),
+                WorkerPriority::Low,
+            );
+            let submitted = schedule_task(
+                &mut self.supervisor,
+                task,
+                crate::scheduler::SchedulingMode::Immediate,
+            );
+            if submitted {
+                tracing::info!(target: "runtime", "Worker: model unloader scheduled");
+            } else {
+                tracing::warn!(
+                    target: "runtime",
+                    "Worker: model unloader scheduling failed (capacity full)"
+                );
+            }
+        }
 
         let results = self.process_tasks(db);
         for (task_id, success) in &results {
@@ -383,6 +417,7 @@ impl BackgroundWorkerSystem {
     /// Stop all workers by clearing pending tasks.
     pub fn stop_workers(&mut self) {
         self.health_worker.stop();
+        self.model_unloader_worker.stop();
         self.supervisor.clear_tasks();
         self.refresh_queue_depths();
     }

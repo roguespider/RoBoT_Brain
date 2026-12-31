@@ -248,6 +248,59 @@ pub struct Config {
     /// `max_concurrent_workers` value seeded by the configuration table
     /// migration; an external `config/robot.json` may override it.
     pub max_concurrent_workers: usize,
+    /// Maximum RAM budget in megabytes for this process (Architecture
+    /// Chapter 31 "Resource Management": "Maximum RAM").
+    ///
+    /// Auto-tuned to half of the detected total RAM (minimum 256 MB) when
+    /// unset: "Resources may be tuned automatically based on detected
+    /// hardware" (RoBoT Architecture v0.0.2, Resource Management). No
+    /// runtime enforcement point exists today (there is no RAM allocator to
+    /// bound); the value is validated, logged at startup in
+    /// `src/main.rs`, and reserved for the AI runtime layer built last.
+    pub max_ram_mb: u64,
+    /// Maximum VRAM budget in megabytes (Architecture Chapter 31 "Resource
+    /// Management": "Maximum VRAM").
+    ///
+    /// Deliberately NOT auto-tuned: the hardware profile exposes a GPU
+    /// model string but no VRAM capacity, so any derived value would be
+    /// fabricated. The auto-tuned default of 0 (no VRAM budget) is the
+    /// honest value; set it explicitly when a GPU allocator exists. No
+    /// enforcement point exists today (see [`Self::max_ram_mb`]).
+    pub max_vram_mb: u64,
+    /// Tokio worker-thread count for the process runtime (Architecture
+    /// Chapter 31 "Resource Management": "Thread pools").
+    ///
+    /// Applied in `src/main.rs` via an explicit
+    /// [`tokio::runtime::Builder`] before `App::new`, replacing the bare
+    /// `#[tokio::main]` whose pool size was not configurable. Auto-tuned
+    /// to the detected CPU core count (clamped to [1, 64]), mirroring
+    /// tokio's own default of the core count; validated `>= 1`.
+    pub thread_pool_size: usize,
+    /// Byte budget for the runtime caches (Architecture Chapter 31
+    /// "Resource Management": "Cache sizes").
+    ///
+    /// Enforced by [`crate::runtime::CacheManager`], which FIFO-evicts
+    /// oldest entries once the approximate total exceeds this budget.
+    /// Auto-tuned to 2% of detected total RAM (clamped to [1 MiB, 256
+    /// MiB]); validated `> 0`.
+    pub cache_size_bytes: u64,
+    /// Byte quota for archive-extraction temp storage (Architecture
+    /// Chapter 31 "Resource Management": "Temporary storage").
+    ///
+    /// Enforced by the ingestor archive handler, which prunes oldest
+    /// extraction directories before creating a new one. Auto-tuned to
+    /// 10% of detected available storage (clamped to [64 MiB, 8 GiB]);
+    /// validated `> 0`.
+    pub temp_storage_limit: u64,
+    /// Seconds a model may stay idle before the unloader worker releases
+    /// it (Architecture Chapter 31 "Resource Management": "Model idle
+    /// timeout").
+    ///
+    /// Drives [`crate::workers::ModelUnloaderWorker`]'s cycle period.
+    /// No model state exists at runtime today (the AI runtime is built
+    /// last), so the worker honestly reports "no models registered" each
+    /// cycle; validated `>= 1` (0 would busy-spin the loop).
+    pub model_idle_timeout_secs: u64,
     /// Runtime category (Chapter 31).
     pub runtime: RuntimeConfig,
     /// Database category (Chapter 31).
@@ -275,8 +328,13 @@ pub struct Config {
 impl Default for Config {
     /// Built-in defaults: every cognitive subsystem enabled and every
     /// category at its production value. An absent configuration file
-    /// yields exactly this shape.
+    /// yields exactly this shape. The six resource-management fields are
+    /// auto-tuned from the detected hardware profile ("Resources may be
+    /// tuned automatically based on detected hardware" — RoBoT
+    /// Architecture v0.0.2, Resource Management); see the `auto_tuned_*`
+    /// helpers and [`DETECTED_HARDWARE`].
     fn default() -> Self {
+        let hardware = &*DETECTED_HARDWARE;
         Self {
             profile: RuntimeProfile::default(),
             memory_enabled: true,
@@ -284,6 +342,12 @@ impl Default for Config {
             planning_enabled: true,
             workers_enabled: true,
             max_concurrent_workers: crate::scheduler::DEFAULT_MAX_CONCURRENT_WORKERS,
+            max_ram_mb: auto_tuned_max_ram_mb(hardware.total_ram_mb),
+            max_vram_mb: AUTO_TUNED_MAX_VRAM_MB,
+            thread_pool_size: auto_tuned_thread_pool_size(hardware.cpu_cores),
+            cache_size_bytes: auto_tuned_cache_size_bytes(hardware.total_ram_mb),
+            temp_storage_limit: auto_tuned_temp_storage_limit(hardware.storage_available_gb),
+            model_idle_timeout_secs: AUTO_TUNED_MODEL_IDLE_TIMEOUT_SECS,
             runtime: RuntimeConfig::default(),
             database: DatabaseConfig::default(),
             ai_models: AiModelsConfig::default(),
@@ -297,6 +361,111 @@ impl Default for Config {
             user_preferences: UserPreferencesConfig::default(),
         }
     }
+}
+
+/// Process-wide detected hardware profile, probed at most once per process.
+///
+/// "Resources may be tuned automatically based on detected hardware"
+/// (RoBoT Architecture v0.0.2, Resource Management).
+/// [`crate::deployment::environment::detect_environment`] runs the
+/// platform probes (WMI on Windows, /proc on Linux, sysctl on macOS);
+/// caching avoids repeating them on every [`Config::default`] call (which
+/// serde also invokes as the missing-field fallback for partial config
+/// files).
+static DETECTED_HARDWARE: LazyLock<crate::deployment::environment::EnvironmentInfo> =
+    LazyLock::new(crate::deployment::environment::detect_environment);
+
+/// Auto-tuned VRAM budget: always 0 megabytes.
+///
+/// Honest non-derivation: the hardware profile provides a GPU model string
+/// but no VRAM capacity, so any positive auto-tuned value would be
+/// fabricated. Documented on [`Config::max_vram_mb`].
+const AUTO_TUNED_MAX_VRAM_MB: u64 = 0;
+
+/// Auto-tuned model idle timeout: 300 seconds.
+///
+/// The hardware profile provides no model-activity signal to derive from
+/// today (no models are loaded at runtime — see
+/// [`crate::deployment::runtime_validation`]); this is a policy constant,
+/// overridable through configuration.
+const AUTO_TUNED_MODEL_IDLE_TIMEOUT_SECS: u64 = 300;
+
+/// Lower clamp for the auto-tuned thread pool size.
+const AUTO_TUNE_MIN_THREAD_POOL_SIZE: usize = 1;
+/// Upper clamp for the auto-tuned thread pool size (pathological core counts).
+const AUTO_TUNE_MAX_THREAD_POOL_SIZE: usize = 64;
+/// Minimum auto-tuned cache budget (1 MiB).
+const AUTO_TUNE_MIN_CACHE_SIZE_BYTES: u64 = 1024 * 1024;
+/// Maximum auto-tuned cache budget (256 MiB).
+const AUTO_TUNE_MAX_CACHE_SIZE_BYTES: u64 = 256 * 1024 * 1024;
+/// Fallback cache budget when the probe reports zero RAM (64 MiB).
+const AUTO_TUNE_FALLBACK_CACHE_SIZE_BYTES: u64 = 64 * 1024 * 1024;
+/// Fallback process RAM budget when the probe reports zero RAM (4096 MB).
+const AUTO_TUNE_FALLBACK_MAX_RAM_MB: u64 = 4096;
+/// Minimum auto-tuned process RAM budget (256 MB).
+const AUTO_TUNE_MIN_MAX_RAM_MB: u64 = 256;
+/// Minimum auto-tuned temp-storage quota (64 MiB).
+const AUTO_TUNE_MIN_TEMP_STORAGE_LIMIT: u64 = 64 * 1024 * 1024;
+/// Maximum auto-tuned temp-storage quota (8 GiB).
+const AUTO_TUNE_MAX_TEMP_STORAGE_LIMIT: u64 = 8 * 1024 * 1024 * 1024;
+/// Fallback temp-storage quota when the probe reports zero available
+/// storage (256 MiB).
+const AUTO_TUNE_FALLBACK_TEMP_STORAGE_LIMIT: u64 = 256 * 1024 * 1024;
+
+/// Auto-tuned thread pool size: the detected CPU core count, clamped to
+/// [1, 64]. Mirrors tokio's own default (its multi-thread runtime uses
+/// the core count) so the out-of-the-box behaviour matches a default
+/// `#[tokio::main]`, while exposing the value as configuration.
+fn auto_tuned_thread_pool_size(cpu_cores: usize) -> usize {
+    cpu_cores.clamp(
+        AUTO_TUNE_MIN_THREAD_POOL_SIZE,
+        AUTO_TUNE_MAX_THREAD_POOL_SIZE,
+    )
+}
+
+/// Auto-tuned cache budget: 2% of detected total RAM, clamped to [1 MiB,
+/// 256 MiB]; falls back to 64 MiB when the probe reports zero RAM (e.g.
+/// an unsupported platform).
+fn auto_tuned_cache_size_bytes(total_ram_mb: u64) -> u64 {
+    if total_ram_mb == 0 {
+        return AUTO_TUNE_FALLBACK_CACHE_SIZE_BYTES;
+    }
+    let two_percent = total_ram_mb.saturating_mul(1024 * 1024) / 50;
+    two_percent.clamp(
+        AUTO_TUNE_MIN_CACHE_SIZE_BYTES,
+        AUTO_TUNE_MAX_CACHE_SIZE_BYTES,
+    )
+}
+
+/// Auto-tuned process RAM budget: half of detected total RAM, minimum 256
+/// MB; falls back to 4096 MB when the probe reports zero RAM. No runtime
+/// enforcement point exists today (see [`Config::max_ram_mb`]); the value
+/// is validated and logged at startup so the AI runtime layer can enforce
+/// it when it lands.
+fn auto_tuned_max_ram_mb(total_ram_mb: u64) -> u64 {
+    if total_ram_mb == 0 {
+        return AUTO_TUNE_FALLBACK_MAX_RAM_MB;
+    }
+    (total_ram_mb / 2).max(AUTO_TUNE_MIN_MAX_RAM_MB)
+}
+
+/// Auto-tuned temp-storage quota: 10% of detected available storage,
+/// clamped to [64 MiB, 8 GiB]; falls back to 256 MiB when the probe
+/// reports zero (or non-positive / NaN) available storage.
+fn auto_tuned_temp_storage_limit(storage_available_gb: f64) -> u64 {
+    // NaN-safe positivity check via partial_cmp: a NaN probe result is
+    // incomparable with 0.0 and falls back honestly.
+    let probe_is_positive = storage_available_gb
+        .partial_cmp(&0.0)
+        .is_some_and(|ordering| ordering == std::cmp::Ordering::Greater);
+    if !probe_is_positive {
+        return AUTO_TUNE_FALLBACK_TEMP_STORAGE_LIMIT;
+    }
+    let quota = (storage_available_gb * 0.1 * (1024.0 * 1024.0 * 1024.0)) as u64;
+    quota.clamp(
+        AUTO_TUNE_MIN_TEMP_STORAGE_LIMIT,
+        AUTO_TUNE_MAX_TEMP_STORAGE_LIMIT,
+    )
 }
 
 impl Config {
@@ -421,6 +590,25 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
     }
     if config.max_concurrent_workers == 0 {
         return Err("max_concurrent_workers must be greater than zero".to_string());
+    }
+    // Resource-management sanity bounds (Architecture Chapter 31 "Resource
+    // Management"): every derived limit must stay positive so enforcement
+    // points (runtime worker pool, cache budget, temp quota, idle
+    // unloader) always have a meaningful value.
+    if config.thread_pool_size == 0 {
+        return Err("thread_pool_size must be at least 1".to_string());
+    }
+    if config.cache_size_bytes == 0 {
+        return Err("cache_size_bytes must be greater than zero".to_string());
+    }
+    if config.temp_storage_limit == 0 {
+        return Err("temp_storage_limit must be greater than zero".to_string());
+    }
+    if config.max_ram_mb == 0 {
+        return Err("max_ram_mb must be greater than zero".to_string());
+    }
+    if config.model_idle_timeout_secs == 0 {
+        return Err("model_idle_timeout_secs must be at least 1".to_string());
     }
     Ok(())
 }
