@@ -179,6 +179,8 @@ impl MaintenanceWorker {
                 MaintenanceTaskType::ConfidenceMaintenance,
                 MaintenanceTaskType::TrustDecay,
                 MaintenanceTaskType::ConfigHotReload,
+                MaintenanceTaskType::OrphanCleanup,
+                MaintenanceTaskType::IntegrityCheck,
             ],
         }
     }
