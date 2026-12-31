@@ -556,6 +556,47 @@ impl App {
     pub async fn run(mut self) -> Result<()> {
         let run_start = std::time::Instant::now();
 
+        // Runtime validation gate (Architecture Chapter 31, "Runtime
+        // Validation", doc lines 23612-23625): the eight deployment checks
+        // (configuration, database integrity, AI models, plugins, required
+        // directories, file permissions, hardware compatibility, runtime
+        // dependencies) must pass before the system enters the Ready state.
+        // Failure is fatal: startup aborts here, before the bootstrap pass
+        // and before run_stdio_server begins serving.
+        match crate::deployment::validate_runtime(&self.config, &self.mcp_context.database) {
+            Ok(()) => {
+                tracing::info!(
+                    target: "startup",
+                    "Runtime validation passed - entering Ready state"
+                );
+                // Deployment lifecycle audit (Chapter 31): record the
+                // validation result in the architecture trace, using the
+                // same record_deployment_trace pattern as the startup
+                // diagnostics below.
+                let validation_flow = "checks=configuration,database_integrity,ai_models,plugins,required_directories,file_permissions,hardware,runtime_dependencies";
+                if let Err(e) = crate::common::principles::trace::record_deployment_trace(
+                    &self.mcp_context.database,
+                    "runtime_validation",
+                    validation_flow,
+                    "deployment-lifecycle",
+                )
+                .await
+                {
+                    tracing::warn!(
+                        target: "startup",
+                        "Failed to record runtime validation trace: {e}"
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::error!(
+                    target: "startup",
+                    "Runtime validation failed - startup aborted: {e}"
+                );
+                return Err(e);
+            }
+        }
+
         // Run deployment bootstrap verification (Architecture Chapter 31).
         // Threads the components App::new already built into a validation-only
         // pass, using the configuration loaded at startup: run_bootstrap

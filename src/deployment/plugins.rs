@@ -16,8 +16,10 @@ use std::path::{Path, PathBuf};
 
 /// Manifest file name expected in each plugin subdirectory.
 const MANIFEST_FILE: &str = "plugin.json";
-/// State file persisting plugin enablement across restarts.
-const STATE_FILE: &str = "plugins_state.json";
+/// State file persisting plugin enablement across restarts. Crate-visible
+/// so the startup runtime validation gate (src/deployment/runtime_validation.rs)
+/// checks the same file name the plugin manager writes.
+pub(crate) const STATE_FILE: &str = "plugins_state.json";
 
 /// A deployed plugin.
 #[derive(Debug, Clone)]
