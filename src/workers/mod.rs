@@ -8,6 +8,7 @@
 //! and pattern learning (Architecture §23.6.5).
 
 pub mod experience_worker;
+pub mod health_worker;
 pub mod knowledge_worker;
 pub mod learning_worker;
 pub mod maintenance_worker;
@@ -18,6 +19,7 @@ pub mod supervisor;
 
 // Re-export worker types from submodules
 pub use experience_worker::ExperienceWorker;
+pub use health_worker::HealthWorker;
 pub use knowledge_worker::KnowledgeGraphWorker;
 pub use learning_worker::LearningWorker;
 pub use maintenance_worker::{
@@ -46,6 +48,9 @@ pub struct BackgroundWorkerSystem {
     pub knowledge_graph_worker: KnowledgeGraphWorker,
     /// Maintenance scheduler — runs autonomous maintenance tasks (Architecture §23.6.5).
     pub maintenance_scheduler: MaintenanceScheduler,
+    /// Continuous health monitor — Chapter 31 "Health Monitoring" signals on a
+    /// dedicated thread, running without user activity.
+    pub health_worker: HealthWorker,
     /// Task queue.
     pub task_queue: Vec<BackgroundTask>,
 }
@@ -88,6 +93,7 @@ impl BackgroundWorkerSystem {
                 priority: "low".to_string(),
             },
             maintenance_scheduler: MaintenanceScheduler::new(),
+            health_worker: HealthWorker::new(),
             task_queue: Vec::new(),
         }
     }
@@ -95,6 +101,7 @@ impl BackgroundWorkerSystem {
     /// Enqueue a new background task.
     pub fn enqueue_task(&mut self, task: BackgroundTask) {
         self.task_queue.push(task);
+        self.refresh_queue_depths();
     }
 
     /// Get the number of pending tasks.
@@ -218,6 +225,35 @@ impl BackgroundWorkerSystem {
                 );
             }
         }
+        if self.health_worker.enabled {
+            // Chapter 31 continuous health monitor: spawn the periodic loop
+            // thread (accumulates health_reports/metrics rows on an idle
+            // server without user activity), then record the coordination
+            // task. The scheduler's WorkerType enum lives outside this
+            // change set and has no health variant, so the task is tracked
+            // under MaintenanceWorker with a distinct task_id and payload
+            // identifying the health monitor.
+            self.health_worker.start(db);
+            let task = WorkerTask::new(
+                "health-worker-001",
+                WorkerType::MaintenanceWorker,
+                serde_json::json!({"action": "start", "worker": "health_monitor"}),
+                WorkerPriority::Low,
+            );
+            let submitted = schedule_task(
+                &mut self.supervisor,
+                task,
+                crate::scheduler::SchedulingMode::Immediate,
+            );
+            if submitted {
+                tracing::info!(target: "runtime", "Worker: health monitor scheduled");
+            } else {
+                tracing::warn!(
+                    target: "runtime",
+                    "Worker: health monitor scheduling failed (capacity full)"
+                );
+            }
+        }
 
         let results = self.process_tasks(db);
         for (task_id, success) in &results {
@@ -273,6 +309,7 @@ impl BackgroundWorkerSystem {
         }
 
         let results = self.supervisor.execute_pending();
+        self.refresh_queue_depths();
 
         // §23.8 post-execution: record completions, failures, and the settled
         // worker state.
@@ -345,7 +382,20 @@ impl BackgroundWorkerSystem {
 
     /// Stop all workers by clearing pending tasks.
     pub fn stop_workers(&mut self) {
+        self.health_worker.stop();
         self.supervisor.clear_tasks();
+        self.refresh_queue_depths();
+    }
+
+    /// Record the live worker-system queue depths for the health monitor
+    /// (Chapter 31 "Queue sizes"). Called from every mutation point so the
+    /// health thread always reports real queue state.
+    fn refresh_queue_depths(&mut self) {
+        let pending = self.supervisor.pending_tasks().len();
+        let running = self.supervisor.running_tasks().len();
+        let queued = self.task_queue.len();
+        self.health_worker
+            .set_queue_depths(pending, running, queued);
     }
 
     /// Check health of all workers.

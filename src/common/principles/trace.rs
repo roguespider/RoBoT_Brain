@@ -6,6 +6,7 @@
 //! row so the architecture alignment can be replayed.
 
 use anyhow::Result;
+use rusqlite::params;
 use std::sync::Arc;
 
 use crate::database::queries::architecture_trace::insert_architecture_trace;
@@ -64,5 +65,59 @@ pub async fn record_deployment_trace(
         trace_id,
     )?;
     tracing::debug!(trace_id = %id, "Deployment lifecycle trace recorded");
+    Ok(())
+}
+
+/// Record a continuous health monitor event (Architecture Chapter 31
+/// "Health Monitoring") from the health worker's dedicated OS thread.
+///
+/// Synchronous (unlike [`record_trace`] and [`record_deployment_trace`]):
+/// the health worker loop runs on a plain `std::thread` with no async
+/// runtime context, so it cannot await.
+///
+/// Writes the canonical plural trace pair (`architecture_traces` +
+/// `trace_events`, the Appendix B core-table listing in
+/// [`crate::database::schema::CORE_TABLES`]). The legacy singular
+/// `architecture_trace` table targeted by [`insert_architecture_trace`] was
+/// confirmed superseded by that pair and dropped by migration 34
+/// (schema_convergence), so inserting into it fails at runtime; health
+/// events go to the tables that exist. All health monitor events share the
+/// `health-monitor` session id so a monitoring sequence can be audited as
+/// one stream.
+pub fn record_health_trace(
+    db: &SqliteDatabase,
+    function_name: &str,
+    data_flow: &str,
+    trace_id: &str,
+) -> Result<()> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let event_id = uuid::Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().timestamp();
+    let conn = db.connection()?;
+
+    // Trace metadata row: one per health cycle, grouped by session id.
+    conn.execute(
+        "INSERT OR IGNORE INTO architecture_traces (id, session_id, root_subsystem, started, finished, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?4, ?4)",
+        params![id, trace_id, function_name, now],
+    )?;
+
+    // Event detail row: callers/dependencies/data_flow mirror the columns
+    // the singular table carried (see migration 29's data mapping).
+    conn.execute(
+        "INSERT OR IGNORE INTO trace_events (id, trace_id, parent_event_id, subsystem, function, duration, confidence, tokens, memory_references, model_references, tool_references, callers, dependencies, data_flow, created_at) \
+         VALUES (?1, ?2, '', 'health_monitor', ?3, 0, 0.0, 0, '', '', '', ?4, ?5, ?6, ?7)",
+        params![
+            event_id,
+            id,
+            function_name,
+            "BackgroundWorkerSystem::start_workers",
+            "database, hardware probes",
+            data_flow,
+            now
+        ],
+    )?;
+
+    tracing::debug!(trace_id = %id, "Health monitor trace recorded");
     Ok(())
 }

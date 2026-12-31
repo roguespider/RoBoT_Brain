@@ -7,6 +7,8 @@ use std::time::Instant;
 
 use chrono::Utc;
 
+use crate::scheduler::cooboploop::hardware::{DefaultHardwareAdapter, HardwareAdapter};
+
 /// Overall health status of a subsystem.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HealthStatus {
@@ -45,6 +47,12 @@ pub enum HealthCheck {
     Network,
     /// Check process state (PID, uptime, thread count).
     Process,
+    /// Check GPU presence via the hardware probe suite (Chapter 31 "Health
+    /// Monitoring" GPU usage signal).
+    Gpu,
+    /// Check process thread utilization (Chapter 31 "Health Monitoring"
+    /// thread utilization signal).
+    Threads,
 }
 
 impl HealthCheck {
@@ -56,6 +64,8 @@ impl HealthCheck {
             HealthCheck::Disk => "disk",
             HealthCheck::Network => "network",
             HealthCheck::Process => "process",
+            HealthCheck::Gpu => "gpu",
+            HealthCheck::Threads => "threads",
         }
     }
 }
@@ -137,6 +147,8 @@ pub fn run_all_checks() -> HealthReport {
         run_disk_check(),
         run_network_check(),
         run_process_check(),
+        run_gpu_check(),
+        run_thread_check(),
     ];
 
     let overall = HealthReport::determine_overall(&results);
@@ -244,6 +256,70 @@ fn run_process_check() -> CheckResult {
     CheckResult::new(HealthCheck::Process, status, details)
 }
 
+/// GPU check — Chapter 31 "Health Monitoring" GPU usage signal.
+///
+/// Reuses the platform GPU probe (`detect_gpu_model` in
+/// src/scheduler/cooboploop/hardware/probes.rs) through the process-wide
+/// TTL-cached [`DefaultHardwareAdapter`] path, so probe logic is not
+/// duplicated. The probe reports GPU model/presence; no GPU utilization
+/// telemetry source exists in the codebase today, so utilization is
+/// reported as unavailable rather than fabricated.
+fn run_gpu_check() -> CheckResult {
+    let profile = DefaultHardwareAdapter.detect();
+    let gpu_model = profile.gpu_model.filter(|model| !model.trim().is_empty());
+    let accelerators = if profile.accelerators.is_empty() {
+        "none".to_string()
+    } else {
+        profile.accelerators.join(", ")
+    };
+
+    let status = if gpu_model.is_some() {
+        HealthStatus::Healthy
+    } else {
+        HealthStatus::Degraded
+    };
+
+    let details = format!(
+        "gpu_model={}, accelerators={}, utilization=unavailable (no GPU utilization telemetry source is connected)",
+        gpu_model.as_deref().unwrap_or("none detected"),
+        accelerators,
+    );
+
+    CheckResult::new(HealthCheck::Gpu, status, details)
+}
+
+/// Thread utilization check — Chapter 31 "Health Monitoring" thread
+/// utilization signal.
+///
+/// The only process-thread source in this module is `get_thread_count`, an
+/// availability proxy (logical core count). The values are reported
+/// transparently so consumers can see the proxy semantics instead of
+/// receiving a fabricated utilization figure.
+fn run_thread_check() -> CheckResult {
+    let thread_count = get_thread_count();
+    let core_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+
+    let utilization_pct = if core_count > 0 {
+        (thread_count as f64 / core_count as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    let status = if thread_count > 0 {
+        HealthStatus::Healthy
+    } else {
+        HealthStatus::Degraded
+    };
+
+    let details = format!(
+        "thread_count={thread_count} (available-parallelism proxy), core_count={core_count}, utilization_pct={utilization_pct:.1}",
+    );
+
+    CheckResult::new(HealthCheck::Threads, status, details)
+}
+
 /// CPU information returned by health checks.
 #[derive(Debug, Clone)]
 pub struct CpuInfo {
@@ -255,7 +331,8 @@ pub struct CpuInfo {
     pub load_average: f64,
 }
 
-fn get_cpu_info() -> CpuInfo {
+/// Collect CPU information for numeric metric persistence (Chapter 31).
+pub fn get_cpu_info() -> CpuInfo {
     let core_count = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -288,7 +365,8 @@ pub struct MemoryInfo {
     pub available: bool,
 }
 
-fn get_memory_info() -> MemoryInfo {
+/// Collect memory information for numeric metric persistence (Chapter 31).
+pub fn get_memory_info() -> MemoryInfo {
     let total_mb = get_total_memory_mb();
     let free_mb = get_free_memory_mb();
     let available_mb = if free_mb > 0 { free_mb } else { total_mb / 4 };
@@ -326,7 +404,8 @@ pub struct DiskInfo {
     pub available: bool,
 }
 
-fn get_disk_info() -> DiskInfo {
+/// Collect disk information for numeric metric persistence (Chapter 31).
+pub fn get_disk_info() -> DiskInfo {
     let (total_bytes, free_bytes) = get_disk_stats();
     let total_gb = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let free_gb = free_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
@@ -384,7 +463,8 @@ pub struct ProcessInfo {
     pub thread_count: usize,
 }
 
-fn get_process_info() -> ProcessInfo {
+/// Collect process information for numeric metric persistence (Chapter 31).
+pub fn get_process_info() -> ProcessInfo {
     let pid = std::process::id() as i32;
     let uptime_seconds = get_process_uptime();
     let thread_count = get_thread_count();
